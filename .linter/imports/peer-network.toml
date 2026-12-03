@@ -97,6 +97,7 @@ labels = [
   { label = "amend:crypto:wallet-artifact-binding", head = "Amendment (Codec artifact binding)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:wallet-codec-features", head = "Amendment (Wallet codec feature boundary)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:wallet-context-remainder", head = "Amendment (Context admission remainder)", kind = "amend", file = "adr/023-cryptographic-base.md" },
+  { label = "amend:crypto:wallet-key-rest", head = "Amendment (Wallet keys at rest)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:wallet-operation-scope", head = "Amendment (Wallet operation scope)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:wallet-parsing-admission", head = "Amendment (Wallet parsing admission)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:wallet-service-trust", head = "Amendment (Wallet service and cryptographic evidence)", kind = "amend", file = "adr/023-cryptographic-base.md" },
@@ -136,6 +137,7 @@ labels = [
   { label = "amend:decomposition:records-marker-recognition", head = "Amendment (Pure marker recognition placement)", kind = "amend", file = "adr/007-crate-decomposition.md" },
   { label = "amend:decomposition:registration-projection-scope", head = "Amendment (Registration projection scope)", kind = "amend", file = "adr/007-crate-decomposition.md" },
   { label = "amend:decomposition:retained-ordering-metadata", head = "Amendment (Retained ordering metadata)", kind = "amend", file = "adr/007-crate-decomposition.md" },
+  { label = "amend:decomposition:secret-home-roles", head = "Amendment (Secret home roles)", kind = "amend", file = "adr/007-crate-decomposition.md" },
   { label = "amend:decomposition:standing-response", head = "Amendment (Standing response and funded partitions)", kind = "amend", file = "adr/007-crate-decomposition.md" },
   { label = "amend:decomposition:storage-representation", head = "Amendment (Storage representation staging)", kind = "amend", file = "adr/007-crate-decomposition.md" },
   { label = "amend:decomposition:storage-server-trust", head = "Amendment (Storage server trust)", kind = "amend", file = "adr/007-crate-decomposition.md" },
@@ -386,6 +388,7 @@ labels = [
   { label = "amend:identity:storage-admission", head = "Amendment (Storage identity admission)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:storage-projection-vectors", head = "Amendment (Storage projection correspondence)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:storage-recipes", head = "Amendment (Permanent storage recipes)", kind = "amend", file = "adr/006-identity-adjudication.md" },
+  { label = "amend:identity:stored-publication", head = "Amendment (Stored publication correspondence)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:verification-operation-evidence", head = "Amendment (Verification operation evidence boundary)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:interchange:api-messages", head = "Amendment (API invocation boundary)", kind = "amend", file = "adr/008-interchange-conventions.md" },
   { label = "amend:interchange:bite-one-contract-map", head = "Amendment (Bite 1 canonical contract map)", kind = "amend", file = "adr/008-interchange-conventions.md" },
@@ -515,6 +518,7 @@ labels = [
   { label = "amend:storage:tree-enumeration", head = "Amendment (Tree enumeration)", kind = "amend", file = "adr/015-durable-storage.md" },
   { label = "amend:storage:typed-statements", head = "Amendment (Typed statement boundary)", kind = "amend", file = "adr/015-durable-storage.md" },
   { label = "amend:storage:unsettled-recognition", head = "Amendment (Unsettled recognition persistence)", kind = "amend", file = "adr/015-durable-storage.md" },
+  { label = "amend:storage:wallet-key-rows", head = "Amendment (Private wallet key rows)", kind = "amend", file = "adr/015-durable-storage.md" },
   { label = "amend:testing:boundary-policy-adaptation", head = "Amendment (Deployment clause)", kind = "amend", file = "adr/017-claim-based-testing.md" },
   { label = "amend:testing:boundary-policy-announcement", head = "Amendment (Deployment clause)", kind = "amend", file = "adr/017-claim-based-testing.md" },
   { label = "amend:testing:boundary-policy-availability", head = "Amendment (Deployment clause)", kind = "amend", file = "adr/017-claim-based-testing.md" },
@@ -610,6 +614,7 @@ labels = [
   { label = "arg:output:release-failure-return", head = "Argument (Returned failures)", kind = "arg", file = "adr/004-command-line-output-contract.md" },
   { label = "arg:xchg:byte-map-order-work", head = "Argument (Adjacent byte-map order work)", kind = "arg", file = "adr/010-interchange-design.md" },
   { label = "arg:xchg:row-uniqueness-work", head = "Argument (Bounded row uniqueness work)", kind = "arg", file = "adr/010-interchange-design.md" },
+  { label = "arg:xchg:sequence-work", head = "Argument (Sequence work and retained capacity)", kind = "arg", file = "adr/010-interchange-design.md" },
   { label = "assum:identity:actor-chain-separation", head = "Assumption (Asset identifiers separate chain contexts)", kind = "assum", file = "adr/006-identity-adjudication.md" },
   { label = "assum:lineage:ancestry", head = "Assumption (Handle ancestry)", kind = "assum", file = "docs/design/lineage.md" },
   { label = "assum:lineage:deposit", head = "Assumption (Deposit and surplus)", kind = "assum", file = "docs/design/lineage.md" },
@@ -1052,6 +1057,7 @@ labels = [
   { label = "def:identity:common-document-replacements", head = "Definition (Replacement common-document recipes)", kind = "def", file = "adr/006-identity-adjudication.md" },
   { label = "def:identity:frame-amount", head = "Definition (Frame amount interpretation)", kind = "def", file = "adr/006-identity-adjudication.md" },
   { label = "def:identity:frame-document-recipe", head = "Definition (Frame document identity recipe)", kind = "def", file = "adr/006-identity-adjudication.md" },
+  { label = "def:identity:frame-document-replacement", head = "Definition (Frame document replacement recipe)", kind = "def", file = "adr/006-identity-adjudication.md" },
   { label = "def:identity:key-document-recipe", head = "Definition (Key document name recipe)", kind = "def", file = "adr/006-identity-adjudication.md" },
   { label = "def:identity:oracle-prefix-documents", head = "Definition (Oracle prefix documents)", kind = "def", file = "adr/006-identity-adjudication.md" },
   { label = "def:identity:oracle-prefix-wire", head = "Definition (Oracle family wire forms)", kind = "def", file = "adr/006-identity-adjudication.md" },
@@ -1266,6 +1272,7 @@ labels = [
   { label = "inv:labels:warrant-totality", head = "Invariant (Warrant totality)", kind = "inv", file = "adr/001-label-calculus.md" },
   { label = "inv:observe:noninterference", head = "Invariant (Observation independence)", kind = "inv", file = "adr/016-observability.md" },
   { label = "inv:observe:secret-boundary", head = "Invariant (Explicit secret boundary)", kind = "inv", file = "adr/016-observability.md" },
+  { label = "inv:observe:wallet-rest-custody", head = "Invariant (Wallet rest correspondence)", kind = "inv", file = "adr/016-observability.md" },
   { label = "inv:oracle:authority", head = "Invariant (Authority of acts new to the catalogue)", kind = "inv", file = "docs/design/oracle.md" },
   { label = "inv:oracle:frame", head = "Invariant (Frame agreement)", kind = "inv", file = "docs/design/oracle.md" },
   { label = "inv:oracle:model-determinism", head = "Invariant (Unique block projection)", kind = "inv", file = "docs/design/oracle-contract.md" },
@@ -1920,6 +1927,7 @@ labels = [
   { label = "rule:xchg:document-construction", head = "Rule (Document construction and publication)", kind = "rule", file = "adr/010-interchange-design.md" },
   { label = "rule:xchg:document-rows", head = "Rule (Checked row fields)", kind = "rule", file = "adr/010-interchange-design.md" },
   { label = "rule:xchg:document-schema", head = "Rule (Document declaration and schema)", kind = "rule", file = "adr/010-interchange-design.md" },
+  { label = "rule:xchg:document-sequences", head = "Rule (Flat checked sequences)", kind = "rule", file = "adr/010-interchange-design.md" },
   { label = "rule:xchg:document-values", head = "Rule (Optional values and references)", kind = "rule", file = "adr/010-interchange-design.md" },
   { label = "rule:xchg:domain-minor-additivity", head = "Rule (Additive domain minors)", kind = "rule", file = "adr/010-interchange-design.md" },
   { label = "rule:xchg:envelope-schema-selection", head = "Rule (Envelope schema selection)", kind = "rule", file = "adr/010-interchange-design.md" },
@@ -1928,6 +1936,8 @@ labels = [
   { label = "rule:xchg:pre-v1-selection", head = "Rule (Initial release case selection)", kind = "rule", file = "adr/010-interchange-design.md" },
   { label = "rule:xchg:public-bridge-boundary", head = "Rule (Public bridge and sealed traversal)", kind = "rule", file = "adr/010-interchange-design.md" },
   { label = "rule:xchg:schema-selection", head = "Rule (Structural schema selection)", kind = "rule", file = "adr/010-interchange-design.md" },
+  { label = "rule:xchg:stored-reading", head = "Rule (Stored reading and delivery)", kind = "rule", file = "adr/010-interchange-design.md" },
+  { label = "rule:xchg:streamed-seal", head = "Rule (Streaming sealed publication)", kind = "rule", file = "adr/010-interchange-design.md" },
   { label = "schema:api:faucet-request", head = "Schema (Faucet request document)", kind = "schema", file = "adr/018-public-api.md" },
   { label = "schema:api:faucet-result", head = "Schema (Faucet result document)", kind = "schema", file = "adr/018-public-api.md" },
   { label = "schema:identity:act-receipt", head = "Schema (Act receipt)", kind = "schema", file = "adr/006-identity-adjudication.md" },
@@ -2231,6 +2241,7 @@ labels = [
   { label = "sig:xchg:native-naming", head = "Signature (Native naming interface)", kind = "sig", file = "adr/010-interchange-design.md" },
   { label = "sig:xchg:registry-api", head = "Signature (Registry)", kind = "sig", file = "adr/010-interchange-design.md" },
   { label = "sig:xchg:restraint-api", head = "Signature (Restraint report)", kind = "sig", file = "adr/010-interchange-design.md" },
+  { label = "sig:xchg:stored-publication", head = "Signature (Stored publication seam)", kind = "sig", file = "adr/010-interchange-design.md" },
   { label = "sig:xchg:theory-api", head = "Signature (Theory surface)", kind = "sig", file = "adr/010-interchange-design.md" },
   { label = "sig:xchg:value-model", head = "Signature (Value model)", kind = "sig", file = "adr/010-interchange-design.md" },
   { label = "sig:xchg:verdict-api", head = "Signature (Dispatch and verdict)", kind = "sig", file = "adr/010-interchange-design.md" },
@@ -2380,7 +2391,7 @@ labels = [
 
 [source]
 owner = "PEERNETWORK"
-commit = "dac2453fe39afdf1a527ad8bb072e1c24bf10f7e"
+commit = "c7a42cd37a9c2d5cc3eb8bdaa0c095fb188240d8"
 
 [kinds]
 environments = [
