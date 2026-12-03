@@ -1,0 +1,7 @@
+namespace = "org.peer-network.descriptor-wallet.linter.shape"
+version = [1, 0, 0]
+
+universe = "tracked-exclusive"
+ignore = [
+  { name = "build", pattern = '%s"target/" *VCHAR' },
+]

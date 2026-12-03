@@ -1,0 +1,4 @@
+[toolchain]
+# Use the maintained current nightly with rustfmt and Clippy.
+channel = "nightly"
+components = ["rustfmt", "clippy"]

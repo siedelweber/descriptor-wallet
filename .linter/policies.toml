@@ -1,0 +1,18 @@
+namespace = "org.peer-network.descriptor-wallet.linter.policies"
+version = [1, 0, 0]
+
+policies = [
+  { owner = "DESCRIPTORWALLET", policy = "labels.citations-import-form" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.citations-imported-resolve" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.citations-layer-conform" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.citations-local-resolve" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.generated-regions-conform" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.heads-conform" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.mints-kind-conform" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.mints-unique" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.mints-well-formed" },
+  { owner = "DESCRIPTORWALLET", policy = "labels.outlines-conform" },
+  { owner = "DESCRIPTORWALLET", policy = "owners.reach-conform" },
+  { owner = "DESCRIPTORWALLET", policy = "owners.crate-names-conform" },
+  { owner = "DESCRIPTORWALLET", policy = "profile.tests-conform" },
+]

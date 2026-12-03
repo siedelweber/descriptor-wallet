@@ -1,0 +1,14 @@
+namespace = "org.peer-network.descriptor-wallet.linter.owners"
+version = [1, 0, 0]
+root_owner = "DESCRIPTORWALLET"
+
+owners = ["DESCRIPTORWALLET", "PEERNETWORK"]
+imports = [{ owner = "PEERNETWORK", registry = ".linter/imports/peer-network.toml" }]
+partitions = [
+  { name = "root", owner = "DESCRIPTORWALLET", pattern = '( %s".gitignore" / %s"Cargo.toml" / %s"Cargo.lock" / %s"rust-toolchain.toml" / %s"LICENSE-CODE" / %s"LICENSE-DOCS" / %s"AGENTS.md" / %s"CONTRIBUTING.md" / %s"README.md" )' },
+  { name = "packages", owner = "DESCRIPTORWALLET", pattern = '%s"packages/" *VCHAR' },
+  { name = "declarations", owner = "DESCRIPTORWALLET", pattern = '%s".linter/" *VCHAR' },
+  { name = "records", owner = "DESCRIPTORWALLET", pattern = '%s"adr/" *VCHAR' },
+  { name = "documents", owner = "DESCRIPTORWALLET", pattern = '%s"docs/" *VCHAR' },
+]
+may_cite = [{ owner = "DESCRIPTORWALLET", target = "PEERNETWORK" }]

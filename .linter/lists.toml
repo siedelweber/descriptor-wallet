@@ -1,0 +1,41 @@
+namespace = "class.linter.lists"
+version = [1, 0, 0]
+
+[DESCRIPTORWALLET."labels.citations-import-form"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.citations-imported-resolve"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.citations-layer-conform"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.citations-local-resolve"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.generated-regions-conform"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.heads-conform"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.mints-kind-conform"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.mints-unique"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.mints-well-formed"]
+allowances = []
+
+[DESCRIPTORWALLET."labels.outlines-conform"]
+allowances = []
+
+[DESCRIPTORWALLET."owners.reach-conform"]
+allowances = []
+
+[DESCRIPTORWALLET."owners.crate-names-conform"]
+allowances = []
+
+[DESCRIPTORWALLET."profile.tests-conform"]
+allowances = []
