@@ -20,3 +20,12 @@ version = "0.1.0"
 dependencies = [
  "wallet-descriptor-types",
 ]
+
+[[package]]
+name = "wallet-signing"
+version = "0.1.0"
+dependencies = [
+ "wallet-custody",
+ "wallet-descriptor-types",
+ "wallet-rest-types",
+]
