@@ -1,9 +1,11 @@
+use std::rc::Rc;
 use wallet_descriptor_types::Descriptor;
 use wallet_signing::{
     Admission, AdmissionCompletion, AdmissionRefusal, AdmissionRequest, AdmissionSource,
-    IngressRefusal, OpenStatus, Operand, Rejected, RetireHandle, Retirement, RetirementControl,
-    RetirementReport, Signature, SigningCause, SigningCompletion, SigningPermit, SigningRefusal,
-    SigningRequest, WalletLifecycle, WalletLimits,
+    ConsumerClose, IngressRefusal, InitializationFailure, OpenStatus, Operand, Rejected,
+    RetireHandle, Retirement, RetirementControl, RetirementReport, Signature, SigningCause,
+    SigningCompletion, SigningPermit, SigningRefusal, SigningRequest, StartupCause,
+    WalletLifecycle, WalletLimits,
 };
 
 struct ExternalRequest {
@@ -42,6 +44,17 @@ impl AdmissionCompletion for ExternalAdmission {
 struct ExternalLifecycle;
 impl WalletLifecycle for ExternalLifecycle {
     fn opened(self, _: OpenStatus) {}
+}
+struct ExternalFailure(bool);
+impl InitializationFailure for ExternalFailure {
+    type Remainder = Rc<()>;
+    fn close(self) -> ConsumerClose<Self::Remainder> {
+        if self.0 {
+            ConsumerClose::Unconfirmed(Rc::new(()))
+        } else {
+            ConsumerClose::Closed
+        }
+    }
 }
 
 fn typecheck<
@@ -212,12 +225,41 @@ fn signing_public_contract() {
         OpenStatus::Configuration,
         OpenStatus::Allowance,
         OpenStatus::Protection,
+        OpenStatus::Integration,
+        OpenStatus::CleanupUnconfirmed {
+            cause: StartupCause::Integration,
+        },
     ] {
         match value {
             OpenStatus::Ready => (),
             OpenStatus::Configuration => (),
             OpenStatus::Allowance => (),
             OpenStatus::Protection => (),
+            OpenStatus::Integration => (),
+            OpenStatus::CleanupUnconfirmed { cause } => {
+                assert_eq!(cause, StartupCause::Integration);
+            }
         }
+    }
+    for cause in [
+        StartupCause::Configuration,
+        StartupCause::Allowance,
+        StartupCause::Protection,
+        StartupCause::Integration,
+    ] {
+        match cause {
+            StartupCause::Configuration => (),
+            StartupCause::Allowance => (),
+            StartupCause::Protection => (),
+            StartupCause::Integration => (),
+        }
+    }
+    match ExternalFailure(false).close() {
+        ConsumerClose::Closed => (),
+        ConsumerClose::Unconfirmed(_) => panic!("expected confirmed close"),
+    }
+    match ExternalFailure(true).close() {
+        ConsumerClose::Unconfirmed(remainder) => assert_eq!(Rc::strong_count(&remainder), 1),
+        ConsumerClose::Closed => panic!("expected retained remainder"),
     }
 }

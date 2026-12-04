@@ -39,8 +39,8 @@ pub use completion::{RetirementReport, SigningCompletion};
 pub use control::{Rejected, RetireHandle};
 pub use permit::SigningPermit;
 pub use request::{Operand, SigningRequest};
-pub use startup::WalletLifecycle;
+pub use startup::{ConsumerClose, InitializationFailure, WalletLifecycle};
 pub use values::{
     Admission, AdmissionRefusal, IngressRefusal, OpenStatus, Retirement, RetirementControl,
-    Signature, SigningCause, SigningRefusal, WalletLimits,
+    Signature, SigningCause, SigningRefusal, StartupCause, WalletLimits,
 };

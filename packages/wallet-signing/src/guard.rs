@@ -1,7 +1,10 @@
 use std::{
     cell::Cell,
+    io,
     panic::{AssertUnwindSafe, catch_unwind},
     process,
+    sync::mpsc,
+    thread::{self, JoinHandle},
 };
 
 thread_local! { static WALLET_THREAD: Cell<bool> = const { Cell::new(false) }; }
@@ -66,12 +69,43 @@ where
     }
 }
 
-pub(crate) fn spawn_wallet_thread<F, T>(body: F) -> std::thread::JoinHandle<T>
+type SpawnOperation = fn(Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>;
+
+fn builder_spawn(job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().spawn(job)
+}
+
+// The attempted spawn owns no bootstrap; both failed launch branches abort while the submitting frame retains it (´alg:wdguide:signing-launch´).
+fn launch_core<B>(bootstrap: B, run: fn(B), spawn: SpawnOperation) -> JoinHandle<()>
 where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
+    B: Send + 'static,
 {
-    std::thread::spawn(move || wallet_thread(body))
+    let (sender, receiver) = mpsc::sync_channel::<B>(1);
+    let job = Box::new(move || {
+        wallet_thread(|| {
+            let _unwind = AbortOnUnwind;
+            let packet = match receiver.recv() {
+                Ok(packet) => packet,
+                Err(_) => process::abort(),
+            };
+            run(packet);
+        });
+    });
+    let started = match spawn(job) {
+        Ok(started) => started,
+        Err(_) => process::abort(),
+    };
+    if let Err(_unsent) = sender.send(bootstrap) {
+        process::abort();
+    }
+    started
+}
+
+pub(crate) fn spawn_wallet_thread<B>(bootstrap: B, run: fn(B)) -> JoinHandle<()>
+where
+    B: Send + 'static,
+{
+    launch_core(bootstrap, run, builder_spawn)
 }
 
 #[cfg(test)]
@@ -87,7 +121,8 @@ mod tests {
         io::{self, Write},
         panic::panic_any,
         process::Command,
-        sync::Arc,
+        rc::Rc,
+        sync::{Arc, mpsc},
     };
     use wallet_descriptor_types::{
         Descriptor, DescriptorType, DescriptorVisitor, EnumerationResult,
@@ -263,6 +298,45 @@ mod tests {
         }
     }
 
+    struct LaunchBootstrap;
+    impl Drop for LaunchBootstrap {
+        fn drop(&mut self) {
+            mark("BOOTSTRAP_DROPPED");
+        }
+    }
+    struct CallerFrame;
+    impl Drop for CallerFrame {
+        fn drop(&mut self) {
+            mark("CALLER_UNWOUND");
+        }
+    }
+    fn run_launch(_: LaunchBootstrap) {
+        mark("CONSUMER_METHOD");
+    }
+    fn refused_spawn(job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+        drop(job);
+        Err(io::Error::other("fixed launch refusal"))
+    }
+    fn lost_handoff_spawn(job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+        // Receiver loss precedes the send without a scheduling race (´verif:wdguide:signing-launch-fatal´).
+        drop(job);
+        thread::Builder::new().spawn(|| {})
+    }
+
+    /// ´test:unit:signing-launch-cases´
+    #[test]
+    fn signing_launch_cases() {
+        struct Packet(mpsc::Sender<(bool, u32)>);
+        fn run(packet: Packet) {
+            let local = Rc::new(7u32);
+            packet.0.send((on_wallet_thread(), *local)).unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        let worker = spawn_wallet_thread(Packet(tx), run);
+        worker.join().unwrap();
+        assert_eq!(rx.recv().unwrap(), (true, 7));
+    }
+
     /// ´test:unit:signing-guard-cases´
     #[test]
     fn signing_guard_cases() {
@@ -280,6 +354,8 @@ mod tests {
             "destructor",
             "wallet-internal",
             "wallet-thread",
+            "spawn-refused",
+            "handoff-lost",
         ];
         for fixture in fixtures
             .into_iter()
@@ -301,6 +377,9 @@ mod tests {
                 "OTHER_COMPLETION",
                 "LOAN_ENDED",
                 "PAYLOAD_DROPPED",
+                "BOOTSTRAP_DROPPED",
+                "CONSUMER_METHOD",
+                "CALLER_UNWOUND",
             ] {
                 assert!(
                     !stdout.contains(forbidden),
@@ -389,6 +468,14 @@ mod tests {
                 fail()
             }),
             "wallet-thread" => wallet_thread(fail),
+            "spawn-refused" => {
+                let _caller = CallerFrame;
+                let _ = launch_core(LaunchBootstrap, run_launch, refused_spawn);
+            }
+            "handoff-lost" => {
+                let _caller = CallerFrame;
+                let _ = launch_core(LaunchBootstrap, run_launch, lost_handoff_spawn);
+            }
             // A false continuation premise must fail the assertion (´inv:wdesign:callback-panic-fatal´).
             #[cfg(debug_assertions)]
             "assertion" => invoke(|| normal_return((), true)),

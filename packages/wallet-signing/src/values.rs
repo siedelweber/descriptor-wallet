@@ -84,4 +84,14 @@ pub enum OpenStatus {
     Configuration,
     Allowance,
     Protection,
+    Integration,
+    CleanupUnconfirmed { cause: StartupCause },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum StartupCause {
+    Configuration,
+    Allowance,
+    Protection,
+    Integration,
 }

@@ -1260,7 +1260,7 @@ fn stop_finished(state: StopState) -> Option<Next> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GenerationSpec;
+    use crate::{FrozenCustodyRequest, GenerationSpec, request};
     use std::{marker::PhantomData, rc::Rc};
     use wallet_descriptor_types::{DescriptorType, KeyType, Program};
     use wallet_rest_types::{
@@ -1424,6 +1424,39 @@ mod tests {
             CustodyOperation::RenewUse(d()),
             CustodyOperation::Stop,
         ];
+        let allowance = RestAllowance::new(1, 64);
+        let frozen = [
+            FrozenCustodyRequest::Generate {
+                spec,
+                selection: 7u8,
+                authorization: (),
+                allowance,
+            },
+            FrozenCustodyRequest::Restore {
+                descriptor: d(),
+                allowance,
+            },
+            FrozenCustodyRequest::ResolveCreation {
+                descriptor: d(),
+                selection: 7,
+                allowance,
+            },
+            FrozenCustodyRequest::Retire {
+                descriptor: d(),
+                authorization: (),
+                allowance,
+            },
+            FrozenCustodyRequest::ResolveRetirement {
+                descriptor: d(),
+                allowance,
+            },
+            FrozenCustodyRequest::RenewUse {
+                descriptor: d(),
+                authorization: (),
+                allowance,
+            },
+            FrozenCustodyRequest::Stop { allowance },
+        ];
         let phases = [
             None,
             Some(CustodyPhase::Candidate),
@@ -1502,7 +1535,9 @@ mod tests {
             for (column, operation) in operations.into_iter().enumerate() {
                 let mut initial = empty();
                 initial.entry = phase.map(entry);
-                let result = begin(initial, operation, admission());
+                let translated = request::operation(&frozen[column]);
+                assert_eq!(translated, operation);
+                let result = begin(initial, translated, admission());
                 assert_eq!(
                     result.next, expected[row][column],
                     "row {row} column {column}"
