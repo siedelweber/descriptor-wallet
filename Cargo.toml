@@ -6,3 +6,8 @@ resolver = "3"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "deny"
