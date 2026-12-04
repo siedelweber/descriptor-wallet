@@ -1,4 +1,4 @@
-# Environment names, kinds, reserved kinds, and extensions from peer-network-rs commit e7c20e7a1c2b969d45e4a255b2b6b56dafa26141.
+# Environment names, kinds, reserved kinds, and extensions from peer-network-rs commit f4f6096711811d9685d0fa58953af9e41942d93d.
 namespace = "org.peer-network.descriptor-wallet.linter.environments"
 version = [1, 0, 0]
 

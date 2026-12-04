@@ -93,6 +93,7 @@ labels = [
   { label = "amend:crypto:shared-native-signing", head = "Amendment (Shared native signing admission)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:single-scheme-key", head = "Amendment (One scheme per purpose key)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:token-control-custody", head = "Amendment (Token control custody)", kind = "amend", file = "adr/023-cryptographic-base.md" },
+  { label = "amend:crypto:token-control-signing-admission", head = "Amendment (Token-control signing admission)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:vendored-secret-ownership", head = "Amendment (Vendored secret ownership boundary)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:wallet-artifact-binding", head = "Amendment (Codec artifact binding)", kind = "amend", file = "adr/023-cryptographic-base.md" },
   { label = "amend:crypto:wallet-codec-features", head = "Amendment (Wallet codec feature boundary)", kind = "amend", file = "adr/023-cryptographic-base.md" },
@@ -382,12 +383,12 @@ labels = [
   { label = "amend:identity:publication-core-digest", head = "Amendment (Canonical publication-core digest)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:result-position", head = "Amendment (Retained result position identity)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:result-position-recipe", head = "Amendment (Result position recipe and refusals)", kind = "amend", file = "adr/006-identity-adjudication.md" },
-  { label = "amend:identity:sha-two-line", head = "Amendment (Permanent recipes, implementing line)", kind = "amend", file = "adr/006-identity-adjudication.md" },
+  { label = "amend:identity:sha-two-line", head = "Amendment (Recipe implementation line)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:shared-key-messages", head = "Amendment (Shared-key signed objects)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:signing-key-hash", head = "Amendment (Signing key hash admission)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:storage-admission", head = "Amendment (Storage identity admission)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:storage-projection-vectors", head = "Amendment (Storage projection correspondence)", kind = "amend", file = "adr/006-identity-adjudication.md" },
-  { label = "amend:identity:storage-recipes", head = "Amendment (Permanent storage recipes)", kind = "amend", file = "adr/006-identity-adjudication.md" },
+  { label = "amend:identity:storage-recipes", head = "Amendment (Storage recipes)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:stored-publication", head = "Amendment (Stored publication correspondence)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:identity:verification-operation-evidence", head = "Amendment (Verification operation evidence boundary)", kind = "amend", file = "adr/006-identity-adjudication.md" },
   { label = "amend:interchange:api-messages", head = "Amendment (API invocation boundary)", kind = "amend", file = "adr/008-interchange-conventions.md" },
@@ -1042,6 +1043,7 @@ labels = [
   { label = "def:crypto:chain-signing-bindings", head = "Definition (Initial chain signing bindings)", kind = "def", file = "adr/023-cryptographic-base.md" },
   { label = "def:crypto:domain-signing-request", head = "Definition (Public descriptor and request)", kind = "def", file = "adr/023-cryptographic-base.md" },
   { label = "def:crypto:marker-signing-binding", head = "Definition (Candidate Marker binding)", kind = "def", file = "adr/023-cryptographic-base.md" },
+  { label = "def:crypto:token-control-signing-binding", head = "Definition (Token-control signing binding)", kind = "def", file = "adr/023-cryptographic-base.md" },
   { label = "def:design:marker-carry-operands", head = "Definition (Carry operand associations)", kind = "def", file = "docs/design/implementation.md" },
   { label = "def:design:marker-carry-subject", head = "Definition (Frozen marker carry subject)", kind = "def", file = "docs/design/implementation.md" },
   { label = "def:devnet:wire-burn", head = "Definition (Token document)", kind = "def", file = "adr/019-development-network.md" },
@@ -1515,6 +1517,8 @@ labels = [
   { label = "proto:crypto:domain-signing-retirement", head = "Protocol (Signing completion and retirement)", kind = "proto", file = "adr/023-cryptographic-base.md" },
   { label = "proto:crypto:marker-key-custody", head = "Protocol (Marker key keeping)", kind = "proto", file = "adr/023-cryptographic-base.md" },
   { label = "proto:crypto:marker-signing-lifecycle", head = "Protocol (Marker signing lifetime)", kind = "proto", file = "adr/023-cryptographic-base.md" },
+  { label = "proto:crypto:token-control-key-custody", head = "Protocol (Token-control key custody)", kind = "proto", file = "adr/023-cryptographic-base.md" },
+  { label = "proto:crypto:token-control-signing-lifecycle", head = "Protocol (Token-control signing lifecycle)", kind = "proto", file = "adr/023-cryptographic-base.md" },
   { label = "proto:design:encoding", head = "Protocol (Encoding profile)", kind = "proto", file = "docs/design/implementation.md" },
   { label = "proto:design:marker-carry-refusal", head = "Protocol (Carry refusals and resources)", kind = "proto", file = "docs/design/implementation.md" },
   { label = "proto:design:marker-root-handoff", head = "Protocol (Consumer root handoff)", kind = "proto", file = "docs/design/implementation.md" },
@@ -1821,6 +1825,7 @@ labels = [
   { label = "rule:foundation:contributing-invariant-routes", head = "Rule (Invariant routes)", kind = "rule", file = "CONTRIBUTING.md" },
   { label = "rule:foundation:editing", head = "Rule (Editing)", kind = "rule", file = "README.md" },
   { label = "rule:foundation:invariant-tests", head = "Rule (Invariant tests)", kind = "rule", file = "CONTRIBUTING.md" },
+  { label = "rule:foundation:linter-release", head = "Rule (Linter release)", kind = "rule", file = "CONTRIBUTING.md" },
   { label = "rule:foundation:test-coverage", head = "Rule (Coverage and edge cases)", kind = "rule", file = "CONTRIBUTING.md" },
   { label = "rule:harness:benchmarks", head = "Rule (Retired benchmark measurements)", kind = "rule", file = "adr/020-testing-harness.md" },
   { label = "rule:harness:burn-targets", head = "Rule (Client burn workflow)", kind = "rule", file = "adr/020-testing-harness.md" },
@@ -1876,7 +1881,7 @@ labels = [
   { label = "rule:identity:platform-hash-hiding", head = "Rule (Unobserved-entropy hash warrant)", kind = "rule", file = "adr/006-identity-adjudication.md" },
   { label = "rule:identity:platform-hash-transition", head = "Rule (Hash recipe transition)", kind = "rule", file = "adr/006-identity-adjudication.md" },
   { label = "rule:identity:provenance-containment", head = "Rule (Provenance containment)", kind = "rule", file = "adr/006-identity-adjudication.md" },
-  { label = "rule:identity:recipe-permanence", head = "Rule (Recipe permanence)", kind = "rule", file = "adr/006-identity-adjudication.md" },
+  { label = "rule:identity:recipe-permanence", head = "Rule (Recipe identity before stability)", kind = "rule", file = "adr/006-identity-adjudication.md" },
   { label = "rule:identity:retirement-order", head = "Rule (Retirement order and effect)", kind = "rule", file = "adr/006-identity-adjudication.md" },
   { label = "rule:identity:well-founded-graph", head = "Rule (Well-founded graph)", kind = "rule", file = "adr/006-identity-adjudication.md" },
   { label = "rule:identity:witness-key-binding", head = "Rule (Witness key binding)", kind = "rule", file = "adr/006-identity-adjudication.md" },
@@ -2327,6 +2332,7 @@ labels = [
   { label = "verif:crypto:marker-signing-admission", head = "Verification (Marker operation admission)", kind = "verif", file = "adr/023-cryptographic-base.md" },
   { label = "verif:crypto:public-verification-fixtures", head = "Verification (Public verification fixtures)", kind = "verif", file = "adr/023-cryptographic-base.md" },
   { label = "verif:crypto:secret-home", head = "Verification (Secret home)", kind = "verif", file = "adr/023-cryptographic-base.md" },
+  { label = "verif:crypto:token-control-signing-admission", head = "Verification (Token-control signing admission)", kind = "verif", file = "adr/023-cryptographic-base.md" },
   { label = "verif:decomposition:protected-package-resolution", head = "Verification (Protected package resolution)", kind = "verif", file = "adr/007-crate-decomposition.md" },
   { label = "verif:design:api-conformance", head = "Verification (API conformance)", kind = "verif", file = "docs/design/implementation.md" },
   { label = "verif:design:burn-disclosures", head = "Verification (burn-boundary)", kind = "verif", file = "docs/design/implementation.md" },
@@ -2391,7 +2397,7 @@ labels = [
 
 [source]
 owner = "PEERNETWORK"
-commit = "e7c20e7a1c2b969d45e4a255b2b6b56dafa26141"
+commit = "f4f6096711811d9685d0fa58953af9e41942d93d"
 
 [kinds]
 environments = [
