@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "wallet-custody"
+version = "0.1.0"
+dependencies = [
+ "wallet-descriptor-types",
+ "wallet-rest-types",
+]
+
+[[package]]
 name = "wallet-descriptor-types"
 version = "0.1.0"
 
