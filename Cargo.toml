@@ -1,5 +1,5 @@
 [workspace]
-members = ["packages/wallet-descriptor-types"]
+members = ["packages/wallet-descriptor-types", "packages/wallet-rest-types"]
 resolver = "3"
 
 [workspace.package]
