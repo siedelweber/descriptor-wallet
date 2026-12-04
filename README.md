@@ -12,7 +12,7 @@
 
 **Scenario (The same key after a restart)** · `scenario:wframe:restart` A consumer selects a descriptor and later asks for another signature after the wallet process has restarted. Where the consumer admits the key's role to durable custody (`cond:wwallet:durable-role`), the wallet supplies custody across the restart through the storage owner under the custody concept's restoration rule (`rule:wwallet:restoration`). The consumer still decides why a signature is wanted and whether the intended action is admissible. This separates the continuity described in (`[PEERNETWORK-inv:observe:wallet-rest-custody]`) from the domain judgements left outside the offer (`cav:wframe:repository-boundary`).
 
-**Proposal (Four responsibilities)** · `proposal:wframe:crate-plan` Four wallet responsibilities separate descriptor values, signing, live custody and the contract with durable custody, as shown in (`tab:wframe:wallet-crates`). Their shared private mechanism lives in the lower wallet-secret-memory crate adopted jointly in (`dec:wdesign:shared-boundary`), without putting the consumer's operations-credential side behind the wallet-key crate. The storage owner implements the custody contract through its existing client (`dec:wframe:consumer-storage`). These are design assignments, not built crates or permission to move code; the move still follows (`dec:wframe:joint-moves`), (`dec:wframe:mapping-home`) and individual site admission under (`rule:wpractice:unsafe-admission`).
+**Proposal (Four responsibilities)** · `proposal:wframe:crate-plan` Four wallet responsibilities separate descriptor values, signing, live custody and the contract with durable custody, as shown in (`tab:wframe:wallet-crates`). Their shared private mechanism lives in the lower wallet-secret-memory crate adopted jointly in (`dec:wdesign:shared-boundary`), without putting the consumer's operations-credential side behind the wallet-key crate. The separate wallet-credential-derivation crate below that mechanism holds the existing borrowed-input arithmetic, adopted in (`dec:wdesign:credential-boundary`), with no custody or consumer dependency. The storage owner implements the custody contract through its existing client (`dec:wframe:consumer-storage`). These are design assignments, not built crates or permission to move code; the move still follows (`dec:wframe:joint-moves`), (`dec:wframe:mapping-home`) and individual site admission under (`rule:wpractice:unsafe-admission`).
 
 **Table (Planned wallet crates)** · `tab:wframe:wallet-crates`
 
@@ -22,6 +22,7 @@
 |wallet-signing|Admitted signing programs and the signing entry for a particular descriptor and supplied data|
 |wallet-custody|The wallet side of the secret home: generation, live custody, restoration, retirement and burn|
 |wallet-rest-types|The closed custody contract implemented by the consumer's storage owner: complete key/descriptor pairs and their creation, restoration and retirement outcomes|
+|wallet-credential-derivation|Bounded credential arithmetic and verifier formatting without custody; adopted design, not built|
 |wallet-secret-memory|One private mapping implementation and closed operations shared by wallet-key and operations-credential owners; adopted design, not built|
 
 ## The surrounding system · `sec:wframe:surroundings`
