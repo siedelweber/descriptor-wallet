@@ -279,6 +279,7 @@ mod tests {
             "signing-completion",
             "destructor",
             "wallet-internal",
+            "wallet-thread",
         ];
         for fixture in fixtures
             .into_iter()
@@ -387,6 +388,7 @@ mod tests {
                 let _retained = (AbortOnUnwind, Retained);
                 fail()
             }),
+            "wallet-thread" => wallet_thread(fail),
             // A false continuation premise must fail the assertion (´inv:wdesign:callback-panic-fatal´).
             #[cfg(debug_assertions)]
             "assertion" => invoke(|| normal_return((), true)),

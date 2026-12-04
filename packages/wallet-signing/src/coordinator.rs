@@ -1999,9 +1999,14 @@ mod tests {
         assert_eq!(alias.generation(), renewed.generation());
         assert!(alias.valid(17, d()));
         renewed.record().release();
-        for (program_admitted, expected) in [
-            (true, SigningRefusal::SigningHeld),
-            (false, SigningRefusal::ProgramNotAdmitted),
+        for (program_admitted, custody_phase, expected) in [
+            (true, CustodyPhase::Retiring, SigningRefusal::SigningHeld),
+            (
+                false,
+                CustodyPhase::Retiring,
+                SigningRefusal::ProgramNotAdmitted,
+            ),
+            (true, CustodyPhase::Live, SigningRefusal::SigningHeld),
         ] {
             let (ingress, queue, _permit, tx, rx) = setup();
             let mut admission_book =
@@ -2035,7 +2040,7 @@ mod tests {
                 assert_eq!(
                     slot.validate(Knowledge {
                         program_admitted,
-                        custody_phase: Some(CustodyPhase::Retiring),
+                        custody_phase: Some(custody_phase),
                         ..known()
                     }),
                     Decision::Ordinary(Ordinary::Refused(expected))
