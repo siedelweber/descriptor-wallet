@@ -1,0 +1,9 @@
+version = 1
+
+[[sites]]
+path = "src/lib.rs"
+item = "touch_one"
+label = "cav:fixture:site"
+admission = "dec:fixture:admission"
+expression = " touch(); "
+safety = "(´cav:fixture:site´) The symbolic pointer is valid for this fixture."

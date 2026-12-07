@@ -1,0 +1,5 @@
+#[expect(unsafe_code, reason = "one reviewed private operation")]
+fn touch_one() {
+    // SAFETY: (´cav:fixture:site´) The symbolic pointer is valid for this fixture.
+    unsafe { touch(); }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "unsafe-fixture"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[lints]
+workspace = true
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "deny"

@@ -7,6 +7,7 @@ imports = [{ owner = "PEERNETWORK", registry = ".linter/imports/peer-network.tom
 partitions = [
   { name = "root", owner = "DESCRIPTORWALLET", pattern = '( %s".gitignore" / %s"Cargo.toml" / %s"Cargo.lock" / %s"rust-toolchain.toml" / %s"LICENSE-CODE" / %s"LICENSE-DOCS" / %s"AGENTS.md" / %s"CONTRIBUTING.md" / %s"README.md" )' },
   { name = "packages", owner = "DESCRIPTORWALLET", pattern = '%s"packages/" *VCHAR' },
+  { name = "ci", owner = "DESCRIPTORWALLET", pattern = '%s"ci/" *VCHAR' },
   { name = "declarations", owner = "DESCRIPTORWALLET", pattern = '%s".linter/" *VCHAR' },
   { name = "records", owner = "DESCRIPTORWALLET", pattern = '%s"adr/" *VCHAR' },
   { name = "documents", owner = "DESCRIPTORWALLET", pattern = '%s"docs/" *VCHAR' },
