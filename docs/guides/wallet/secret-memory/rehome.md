@@ -26,7 +26,7 @@
 
 |Consumer spelling|Destination and treatment|
 |-----------------|-------------------------|
-|``rec:home:scope``|Future package heading ``guide:wdguide:memory-crate``, minted only there|
+|``rec:home:scope``|Package heading ``guide:wdguide:memory-crate``, minted only there|
 |``arg:home:operations-boundary``|(`arg:wdguide:memory-private-support`)|
 |``def:home:operations-boundary``|(`sig:wdguide:memory-protection`), (`sig:wdguide:memory-credential`)|
 |``sec:home:crypto``|(`cav:wdguide:memory-evidence`); no consumer crypto area minted|
@@ -159,7 +159,7 @@
 |Socket bridge|New sealed module and feature, only to the designed extent|Lower callable contract adopted in (`dec:wdesign:primitive-access-admission`); conditional signatures in (`sig:wdguide:memory-key-transfer`); implementation authorized only within the joint landing under (`gate:wdguide:memory-key-implementation`); real transfer evidence held|
 |Wallet-key access|New implementation within the joint landing only|Contract adopted in (`dec:wdesign:primitive-access-admission`); conditional wallet_key signatures and custody use in (`guide:wdguide:memory-wallet-key`) and (`guide:wdguide:custody-execution`); construction authorized within the joint landing, with representation and production-use conditions retained under (`gate:wdguide:memory-key-implementation`)|
 
-**Specification (Destination README)** · `spec:wdguide:memory-readme` The future package README mints only guide:wdguide:memory-crate as its heading and distinct memory-crate-prefixed prose labels for scope, protected roles, public surface, holds and evidence, each citing this guide rather than copying consumer mints. Its source material is the handover README; the earlier template is historical material only, and no current template identity is claimed. Do not copy template generation or claim local regeneration. It distinguishes moved evidence from new bridge work and names no implemented production wallet executor until the held connection exists (`def:wdguide:memory-scope`), (`gate:wdguide:memory-move`).
+**Specification (Destination README)** · `spec:wdguide:memory-readme` The package README mints only guide:wdguide:memory-crate as its heading and distinct memory-crate-prefixed prose labels for scope, protected roles, public surface, holds and evidence, each citing this guide rather than copying consumer mints. Its source material is the handover README; the earlier template is historical material only, and no current template identity is claimed. Do not copy template generation or claim local regeneration. It distinguishes moved evidence from new bridge work and names no implemented production wallet executor until the held connection exists (`def:wdguide:memory-scope`), (`gate:wdguide:memory-move`).
 
 **Table (Handover differences requiring joint reconciliation)** · `tab:wdguide:memory-handover-differences`
 

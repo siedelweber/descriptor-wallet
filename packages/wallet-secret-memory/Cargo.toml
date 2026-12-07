@@ -1,0 +1,17 @@
+[package]
+name = "wallet-secret-memory"
+description = "Owned locked Linux mappings for secret material"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wallet-credential-derivation = { path = "../wallet-credential-derivation" }
+rustix = { version = "=1.1.6", features = ["mm", "process"] }
+zeroize = { version = "=1.9.1", default-features = false }
+getrandom = { version = "=0.4.3", default-features = false }
+tracing = { version = "=0.1.44", features = ["std", "attributes"] }
+
+[lints]
+workspace = true

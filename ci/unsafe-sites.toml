@@ -1,0 +1,49 @@
+version = 1
+
+[[sites]]
+path = "packages/wallet-secret-memory/src/home.rs"
+item = "home::Home::map"
+label = "cav:wdguide:memory-site-map"
+admission = "dec:wdguide:memory-site-map-admission"
+expression = "\n            rustix::mm::mmap_anonymous(\n                std::ptr::null_mut(),\n                len,\n                ProtFlags::READ | ProtFlags::WRITE,\n                MapFlags::PRIVATE,\n            )\n        "
+safety = "The nonzero bounded length requests a fresh private readable/writable anonymous mapping, with no fixed address or overlapping allocation. This owner alone releases it. (´cav:wdguide:memory-site-map´)"
+
+[[sites]]
+path = "packages/wallet-secret-memory/src/home.rs"
+item = "home::Home::protect"
+label = "cav:wdguide:memory-site-advice"
+admission = "dec:wdguide:memory-site-advice-admission"
+expression = " rustix::mm::madvise(self.pointer, self.len, advice) "
+safety = "This single owner holds the live page-aligned mapping with its original full length; no slice exists and neither advice changes the parent's readable/writable mapping. (´cav:wdguide:memory-site-advice´)"
+
+[[sites]]
+path = "packages/wallet-secret-memory/src/home.rs"
+item = "home::Home::lock"
+label = "cav:wdguide:memory-site-lock"
+admission = "dec:wdguide:memory-site-lock-admission"
+expression = " rustix::mm::mlock(self.pointer, self.len) "
+safety = "This single owner holds the live page-aligned mapping with its original full length; it has not been unmapped and no slice is active. (´cav:wdguide:memory-site-lock´)"
+
+[[sites]]
+path = "packages/wallet-secret-memory/src/home.rs"
+item = "home::Home::bytes"
+label = "cav:wdguide:memory-site-bytes"
+admission = "dec:wdguide:memory-site-bytes-admission"
+expression = " std::slice::from_raw_parts_mut(self.pointer.cast(), self.len) "
+safety = "checked_bytes or Drop established this process as the owner and checked that the pointer is non-null before this private call, with no intervening fork or mapping invalidation. This owner's non-null live readable/writable anonymous mapping is zero-initialized. Its original length is within one allocation and isize::MAX. The exclusive self borrow bounds the slice lifetime and excludes other accesses; release requires that borrow to end. (´cav:wdguide:memory-site-bytes´)"
+
+[[sites]]
+path = "packages/wallet-secret-memory/src/home.rs"
+item = "home::Home::unlock"
+label = "cav:wdguide:memory-site-unlock"
+admission = "dec:wdguide:memory-site-unlock-admission"
+expression = " rustix::mm::munlock(self.pointer, self.len) "
+safety = "This single owner still holds the live page-aligned mapping and its original full length; all byte borrows have ended and the mapping has not been released. (´cav:wdguide:memory-site-unlock´)"
+
+[[sites]]
+path = "packages/wallet-secret-memory/src/home.rs"
+item = "home::Home::unmap"
+label = "cav:wdguide:memory-site-unmap"
+admission = "dec:wdguide:memory-site-unmap-admission"
+expression = " rustix::mm::munmap(self.pointer, self.len) "
+safety = "This single owner releases its original page-aligned mapping and full length exactly once; no Rust reference survives and no later operation uses the pointer. (´cav:wdguide:memory-site-unmap´)"
