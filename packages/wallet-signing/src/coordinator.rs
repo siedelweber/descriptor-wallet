@@ -729,7 +729,7 @@ where
             return Err(Rejected::new(IngressRefusal::Busy, envelope));
         }
         rollback.queue = true;
-        // Every custody envelope, explicit Stop included, keeps one durable-operation slot until its completion, so zero durable capacity refuses all custody envelopes (´alg:wdguide:signing-custody-envelope´).
+        // Startup refuses zero durable capacity, so busy durable-operation slots are this reservation's only refusal (´dec:wdesign:durable-capacity´), (´alg:wdguide:signing-custody-envelope´).
         if Accounts::reserve_u32(
             &self.state.accounts.custody_slots,
             1,
@@ -3358,9 +3358,9 @@ mod tests {
     #[test]
     fn signing_startup_cases() {
         for (signing, durable, expected) in [
-            (0, 0, Ok(0)),
+            (0, 0, Err(crate::StartupCause::Configuration)),
             (0, 1, Ok(1)),
-            (2, 0, Ok(2)),
+            (2, 0, Err(crate::StartupCause::Configuration)),
             (2, 3, Ok(3)),
             (u32::MAX, 1, Err(crate::StartupCause::Configuration)),
         ] {
@@ -3368,6 +3368,148 @@ mod tests {
             bounded.signing_request_slots = signing;
             bounded.durable_operation_slots = durable;
             assert_eq!(workspace_count(bounded), expected);
+        }
+        for signing in [0, 2] {
+            let mut bounded = limits();
+            bounded.signing_request_slots = signing;
+            bounded.durable_operation_slots = 0;
+            let mut control = StartupControl::new();
+            assert_eq!(
+                control.step(StepResult::Complete),
+                StartupStage::Configuration
+            );
+            assert_eq!(
+                workspace_count(bounded),
+                Err(crate::StartupCause::Configuration)
+            );
+            let configuration = match workspace_count(bounded) {
+                Ok(_) => StepResult::Complete,
+                Err(cause) => StepResult::Refused(cause),
+            };
+            assert_eq!(control.step(configuration), StartupStage::Cleanup);
+            control.begin_cleanup(0, false);
+            assert_eq!(control.finish_cleanup(), Some(OpenStatus::Configuration));
+            let (tx, rx) = mpsc::channel();
+            let published = Cell::new(0);
+            assert_eq!(
+                guard::wallet_thread(|| control.notify(FakeLifecycle(tx), || {
+                    published.set(published.get() + 1);
+                })),
+                StartupState::Failed
+            );
+            assert_eq!(control.stage(), StartupStage::Failed);
+            assert_eq!(published.get(), 0);
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                vec![Event::Opened(OpenStatus::Configuration)]
+            );
+        }
+
+        let positive_durable = WalletLimits {
+            durable_operation_slots: 1,
+            ..limits()
+        };
+        let all_other_zero = WalletLimits {
+            live_key_slots: 0,
+            candidate_slots: 0,
+            signing_request_slots: 0,
+            durable_operation_slots: 1,
+            queued_envelopes: 0,
+            enumeration_rows: 0,
+            retained_public_bytes: 0,
+            protected_mapping_bytes: 0,
+            selection_bytes: 0,
+        };
+        for (bounded, expected_count) in [
+            (
+                WalletLimits {
+                    live_key_slots: 0,
+                    ..positive_durable
+                },
+                3,
+            ),
+            (
+                WalletLimits {
+                    candidate_slots: 0,
+                    ..positive_durable
+                },
+                3,
+            ),
+            (
+                WalletLimits {
+                    signing_request_slots: 0,
+                    ..positive_durable
+                },
+                1,
+            ),
+            (
+                WalletLimits {
+                    queued_envelopes: 0,
+                    ..positive_durable
+                },
+                3,
+            ),
+            (
+                WalletLimits {
+                    enumeration_rows: 0,
+                    ..positive_durable
+                },
+                3,
+            ),
+            (
+                WalletLimits {
+                    retained_public_bytes: 0,
+                    ..positive_durable
+                },
+                3,
+            ),
+            (
+                WalletLimits {
+                    protected_mapping_bytes: 0,
+                    ..positive_durable
+                },
+                3,
+            ),
+            (
+                WalletLimits {
+                    selection_bytes: 0,
+                    ..positive_durable
+                },
+                3,
+            ),
+            (all_other_zero, 1),
+        ] {
+            let mut control = StartupControl::new();
+            assert_eq!(
+                control.step(StepResult::Complete),
+                StartupStage::Configuration
+            );
+            assert_eq!(workspace_count(bounded), Ok(expected_count));
+            assert_eq!(control.step(StepResult::Complete), StartupStage::Allowance);
+            let (ingress, _queue) = TestIngress::new(17, bounded).unwrap();
+            let _requests = RequestArena::<FakeRequest, FakeCompletion>::new(bounded).unwrap();
+            let _book =
+                AdmissionBook::new(17, bounded, Arc::clone(&ingress.state.accounts)).unwrap();
+            let _custody =
+                CustodyArena::<FakeCustodyRequest, FakeCustodyCompletion>::new(bounded).unwrap();
+            for stage in [
+                StartupStage::Protection,
+                StartupStage::Workspace,
+                StartupStage::Integration,
+                StartupStage::Notification,
+            ] {
+                assert_eq!(control.step(StepResult::Complete), stage);
+            }
+            let (tx, rx) = mpsc::channel();
+            assert_eq!(
+                guard::wallet_thread(|| control.notify(FakeLifecycle(tx), || ingress.ready())),
+                StartupState::Ready
+            );
+            assert_eq!(ingress.state.startup_state(), StartupState::Ready);
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                vec![Event::Opened(OpenStatus::Ready)]
+            );
         }
         for (configuration, allowance, protection, expected) in [
             (false, false, false, OpenStatus::Configuration),
@@ -3806,74 +3948,65 @@ mod tests {
         assert_eq!(calls.load(Ordering::Acquire), 1);
         drop(rejected.into_parts().1);
 
-        for durable in [1, 0] {
-            let mut bounded = limits();
-            bounded.queued_envelopes = 2;
-            bounded.durable_operation_slots = durable;
-            let (ingress, queue) = TestIngress::new(17, bounded).unwrap();
-            let (tx, rx) = mpsc::channel();
-            let freezes = Arc::new(AtomicU32::new(0));
-            ingress.ready();
-            if durable == 1 {
-                ingress
-                    .submit_custody(custody_envelope(
-                        TestFrozen::Stop {
-                            allowance: RestAllowance::new(1, 64),
-                        },
-                        &tx,
-                        &freezes,
-                    ))
-                    .ok()
-                    .unwrap();
-            }
-            let rejected = ingress
-                .submit_custody(custody_envelope(
-                    TestFrozen::Stop {
-                        allowance: RestAllowance::new(1, 64),
-                    },
-                    &tx,
-                    &freezes,
-                ))
-                .err()
-                .unwrap();
-            assert_eq!(rejected.reason(), IngressRefusal::Allowance);
-            let CustodyEnvelope {
-                request,
-                completion,
-            } = rejected.into_parts().1;
-            assert!(matches!(
-                request.frozen.as_ref(),
-                Some(TestFrozen::Stop { .. })
-            ));
-            assert_eq!(freezes.load(Ordering::Acquire), 0);
-            guard::wallet_thread(|| {
-                guard::destroy(request);
-                guard::destroy(completion);
-            });
-            let dropped: Vec<_> = rx.try_iter().collect();
-            assert!(dropped.contains(&Event::CustodyRequestDropped(true)));
-            assert!(dropped.contains(&Event::CustodyCompletionDropped(true)));
-            if durable == 1 {
-                let QueueItem::Custody(envelope, charge) = queue.try_recv().unwrap() else {
-                    panic!("expected first Stop envelope");
-                };
-                Accounts::release_u32(&ingress.state.accounts.queued, 1);
-                let mut arena =
-                    CustodyArena::<FakeCustodyRequest, FakeCustodyCompletion>::new(bounded)
-                        .unwrap();
-                let index = arena.insert(envelope, charge);
-                guard::wallet_thread(|| {
-                    arena.freeze(index);
-                    arena.finish(
-                        index,
-                        CustodyAnswer::Refused(wallet_custody::CustodyCause::Unsupported),
-                        &ingress.state.accounts,
-                    );
-                });
-            } else {
-                assert!(queue.try_recv().is_err());
-            }
-        }
+        let mut bounded = limits();
+        bounded.queued_envelopes = 2;
+        bounded.durable_operation_slots = 1;
+        let (ingress, queue) = TestIngress::new(17, bounded).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let freezes = Arc::new(AtomicU32::new(0));
+        ingress.ready();
+        ingress
+            .submit_custody(custody_envelope(
+                TestFrozen::Stop {
+                    allowance: RestAllowance::new(1, 64),
+                },
+                &tx,
+                &freezes,
+            ))
+            .ok()
+            .unwrap();
+        let rejected = ingress
+            .submit_custody(custody_envelope(
+                TestFrozen::Stop {
+                    allowance: RestAllowance::new(1, 64),
+                },
+                &tx,
+                &freezes,
+            ))
+            .err()
+            .unwrap();
+        assert_eq!(rejected.reason(), IngressRefusal::Allowance);
+        let CustodyEnvelope {
+            request,
+            completion,
+        } = rejected.into_parts().1;
+        assert!(matches!(
+            request.frozen.as_ref(),
+            Some(TestFrozen::Stop { .. })
+        ));
+        assert_eq!(freezes.load(Ordering::Acquire), 0);
+        guard::wallet_thread(|| {
+            guard::destroy(request);
+            guard::destroy(completion);
+        });
+        let dropped: Vec<_> = rx.try_iter().collect();
+        assert!(dropped.contains(&Event::CustodyRequestDropped(true)));
+        assert!(dropped.contains(&Event::CustodyCompletionDropped(true)));
+        let QueueItem::Custody(envelope, charge) = queue.try_recv().unwrap() else {
+            panic!("expected first Stop envelope");
+        };
+        Accounts::release_u32(&ingress.state.accounts.queued, 1);
+        let mut arena =
+            CustodyArena::<FakeCustodyRequest, FakeCustodyCompletion>::new(bounded).unwrap();
+        let index = arena.insert(envelope, charge);
+        guard::wallet_thread(|| {
+            arena.freeze(index);
+            arena.finish(
+                index,
+                CustodyAnswer::Refused(wallet_custody::CustodyCause::Unsupported),
+                &ingress.state.accounts,
+            );
+        });
     }
 
     /// ´test:unit:signing-custody-order-cases´

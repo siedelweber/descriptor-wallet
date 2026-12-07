@@ -220,9 +220,12 @@ impl StartupControl {
 }
 
 pub(crate) fn workspace_count(limits: WalletLimits) -> Result<u32, StartupCause> {
+    if limits.durable_operation_slots == 0 {
+        return Err(StartupCause::Configuration);
+    }
     limits
         .signing_request_slots
-        .checked_add(u32::from(limits.durable_operation_slots != 0))
+        .checked_add(1)
         .ok_or(StartupCause::Configuration)
 }
 
