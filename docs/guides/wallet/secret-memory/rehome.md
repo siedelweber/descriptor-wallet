@@ -4,31 +4,31 @@
 
 **Table (Pinned input SHA-256 digests)** · `tab:wdguide:memory-provenance`
 
-|Input relative to consumer-secret-home|SHA-256|
+|Input relative to pn-handover-e46f5500|SHA-256|
 |--------------------------------------|-------|
-|HEAD.txt|d4f2284d81833390dde6b7022a882eed20230785309cf7aebdf2cc91481c7cec|
-|harness/pn-secret-home-rust.toml|39bfc69ac8e8dde69be72a505adb38654573e2581a4f0693ac52d2df4a0b350b|
-|harness/suites/pn-secret-home::integration.toml|9d0fa0c42c91753993f97581e8bc3a3fa27b4dd9428be98c1d5977459f2a3945|
-|harness/suites/pn-secret-home::public.toml|c503f7d945ff91a665fa0457a1895063156f51dfd33278f38c07c95c93c50702|
-|harness/suites/pn-secret-home::unit.toml|6fb55c4e602d37a800e792d8e22a1ac26826a7320c2da3046c613165797e8648|
-|package/Cargo.toml|2a6f164e555afb5cdeef4400858baf75e58826f807779562d68c42a1a4508e61|
-|package/README.md|287c074f597097dc25b0fd9eb379047bce09e327f15fbb866dbba7fa63fd1ed1|
-|package/src/delivery/tests.rs|d6843eef29cbe1a2ee158a2fca49a3e6314fc4a99e13bd1fc13be8e05af5cc84|
-|package/src/delivery.rs|dd41471348c96a9c108849211c21c7f248ca3d77b6e3913ce178db49a070c755|
-|package/src/lib.rs|4d41c7ad3c121186abe69681d11c9eaf7f2772da89d578917f98a909f902c205|
-|package/src/tests/vectors.rs|53dcc111fc998244c4bc8804d4e9a97ad319222807af3cc9a073e8959dd9501f|
-|package/src/tests.rs|abf8e60c9bb0aa45735be8ec8400f90895775cfc83f134854fb9cfa40d66ce09|
-|package/tests/integration.rs|d72a2a68b02e0b8e8d7ebd7ab6e7058f5e3280db57f1810ac2c6365771656584|
-|package/tests/public.rs|053014f3cf9ebaacefc4dfb3a46ddc2197ab18ca740268e6feba5bf5e0f547cb|
-|root-Cargo.lock|85e965ebdbb6cd88b7e3f4f4baee421ac3e189fdf4cf30cfa0571ef3e7fb9a3e|
-|root-Cargo.toml|1ced5dbff49aeb25f594cd96b8887b30f10ce7ca1d115372210aeeda70633e3b|
-|template/README.md.j2|287c074f597097dc25b0fd9eb379047bce09e327f15fbb866dbba7fa63fd1ed1|
+|packages/secret-home/Cargo.toml|2a6f164e555afb5cdeef4400858baf75e58826f807779562d68c42a1a4508e61|
+|packages/secret-home/README.md|fa43a3bea33bf646df822e77dc635dc84a9f49b8b96dfdab0faa1fa177143c7a|
+|packages/secret-home/src/delivery.rs|f49cba0a64b9fc9e6e8c4ec0bd5e86572f1060538198da1029a03914bdf7d6d8|
+|packages/secret-home/src/delivery/tests.rs|d6843eef29cbe1a2ee158a2fca49a3e6314fc4a99e13bd1fc13be8e05af5cc84|
+|packages/secret-home/src/lib.rs|4bc3b8d6f80d2efc3ce54182df4075d5d4dcdca2e61b01fca14137a2bc2ae2b5|
+|packages/secret-home/src/tests.rs|6f4b73f4ba086c5085362e214a14008c9ba2e6f9b53ab68ed44b39e311ad87e2|
+|packages/secret-home/src/tests/vectors.rs|8bf308c033f80d23d1ee0a5076de2e2bada23f13773f76c8ae7fbe51a2467de4|
+|packages/secret-home/tests/integration.rs|b9656f2480af0be11f199894f72ce190cee3360588fac870a9d64dc3be091137|
+|Cargo.toml|7c9ef38c67185226de36c7ef9a31ce0ef5bc36a74302e80598530d00b3c6b434|
+|Cargo.lock|b1c3e17ff0536e23c2bd9ae37d0777b5417d30c387c6d6e7ddd1825dd49d84df|
+|ci/unsafe-sites.toml|e1cde70c4f267946d6ccae128167f11cb9ceda14a44cb788708ad798a3c1c57b|
+|packages/credential-generator/Cargo.toml|62a63dc8006d5ff9dfd92d86fc452d495bea126c75ef42ad1a29adcd053f43e8|
+|packages/credential-generator/README.md|dea7a99ae9890384600090b62d4e7a0b337e2d7a7575c168f8e1e25653214f9c|
+|packages/credential-generator/src/main.rs|3fd46ff1f92aa4bce89a4b01b8d268094e110a918b7a374bc6144dd1c3f33f45|
+|packages/credential-generator/tests/process.rs|58efffef5eb02acd4d96016ad4eb3b2e9345993bf337b200b61dc547d5d3bfec|
 
 **Table (Local documentary identities)** · `tab:wdguide:memory-label-map`
 
 |Consumer spelling|Destination and treatment|
 |-----------------|-------------------------|
 |``rec:home:scope``|Future package heading ``guide:wdguide:memory-crate``, minted only there|
+|``arg:home:operations-boundary``|(`arg:wdguide:memory-private-support`)|
+|``def:home:operations-boundary``|(`sig:wdguide:memory-protection`), (`sig:wdguide:memory-credential`)|
 |``sec:home:crypto``|(`cav:wdguide:memory-evidence`); no consumer crypto area minted|
 |``rec:home:evidence``|(`verif:wdguide:memory-existing`)|
 |``def:home:protected-verifier``|(`alg:wdguide:memory-credential-build`)|
@@ -67,6 +67,8 @@
 |Consumer-qualified spelling|Destination use|
 |---------------------------|---------------|
 |``[PEERNETWORK-amend:crypto:secret-home]``|Retain as consumer premise in prose; in moved source the CompletionError and Home::complete comments cite (`def:wdguide:memory-completion`) and the other eight comment citations cite (`def:wdguide:memory-owner`)|
+|``[PEERNETWORK-amend:decomposition:secret-home-roles]``|Source OperationsProtection comment becomes (`sig:wdguide:memory-protection`); README placement is expressed by (`dec:wdesign:credential-boundary`), with no new imported mint or authority|
+|``[PEERNETWORK-reg:observe:secret-exits]``|Consumer assignment remains outside the moved mechanism under (`def:wdguide:memory-credential-role`)|
 |``[PEERNETWORK-amend:crypto:secret-home-dependencies]``|Retain consumer-only authority through (`cond:wdguide:memory-dependencies`)|
 |``[PEERNETWORK-amend:lint:secret-home-unsafe]``|Retain consumer history/premises; local permission comes only from (`cond:wdguide:memory-site-admission`)|
 |``[PEERNETWORK-amend:crypto:protected-verifier-residue]``|Retain conditional consumer evidence through (`cond:wdguide:memory-credential-evidence`)|
@@ -89,15 +91,15 @@
 
 |Source source_item|Destination source_item; all use the identity substitutions above|
 |------------------|-----------------------------------------------------------------|
-|Protection::for_credential|home::Protection::for_credential|
+|OperationsProtection::for_credential|home::OperationsProtection::for_credential|
 |Protection::establish|home::Protection::establish|
-|Protection::generate|home::Protection::generate|
-|Protection::import|home::Protection::import|
+|Protection::generate|home::Protection::generate (test-only)|
+|Protection::import|home::Protection::import (test-only)|
 |Home::complete|home::Home::complete|
-|Protection::credential|home::Protection::credential|
-|Credential::complete|home::Credential::complete|
-|delivery::Credential::deliver_password|home::delivery::Credential::deliver_password|
-|delivery::Credential::deliver_verifier|home::delivery::Credential::deliver_verifier|
+|OperationsProtection::credential|home::OperationsProtection::credential|
+|OperationsCredential::complete|home::OperationsCredential::complete|
+|delivery::OperationsCredential::deliver_password|home::delivery::OperationsCredential::deliver_password|
+|delivery::OperationsCredential::deliver_verifier|home::delivery::OperationsCredential::deliver_verifier|
 
 **Notation (Source marks and test identity)** · `ntn:wdguide:memory-marks` Use acute-accent source citations, for example ``(´def:wdguide:memory-owner´)``, and bare inventory documentation marks such as ``/// ´test:unit:kernel-home´`` immediately with the corresponding test documentation. Replace consumer claim mints with citations to the mapped local claims; never mint a guide label again in source. Every occurrence in source, tests and README is accounted for by these tables, with no ownerless consumer spelling left as a local claim (`ntn:wpractice:label-forms`), (`tab:wdguide:memory-label-map`).
 
@@ -126,19 +128,20 @@
 |delivery::tests::validation; ``test:unit:validation``|home::delivery::tests::validation; ``test:unit:validation``|
 |delivery::tests::protected_delivery; ``test:unit:protected-delivery``|home::delivery::tests::protected_delivery; ``test:unit:protected-delivery``|
 |delivery::tests::closed_reader; ``test:unit:closed-reader``|home::delivery::tests::closed_reader; ``test:unit:closed-reader``|
-|declared_budget; ``test:integration:declared-budget``|home::tests::declared_budget; ``test:unit:declared-budget``|
-|kernel_limits; ``test:integration:kernel-limits``|home::tests::kernel_limits; ``test:unit:kernel-limits``|
+|tests::declared_budget; ``test:unit:declared-budget``|home::tests::declared_budget; ``test:unit:declared-budget``|
+|kernel_limits; ``test:integration:kernel-limits``|kernel_limits in tests/integration.rs; ``test:integration:kernel-limits``|
 
 **Table (Harness registration reconciliation)** · `tab:wdguide:memory-harness`
 
-|Consumer registration|Local destination|
-|---------------------|-----------------|
-|pn-secret-home-rust; secret-home-1|wallet-secret-memory built-in Rust harness; no imported implementation registry|
-|pn-secret-home::unit|The 21 source unit tests at their mapped home paths, including null_mapping_refuses_bytes omitted by the old roster|
-|pn-secret-home::public|declared_budget relocated to home::tests; public-surface controls additionally follow (`verif:wdguide:memory-surface`)|
-|pn-secret-home::integration|kernel_limits relocated to home::tests with its isolated child control retained|
+|Consumer registration or source evidence|Local destination|
+|----------------------------------------|-----------------|
+|Historical pn-secret-home-rust; secret-home-1|Built-in Rust harness; current registrations not supplied and still need consumer reconciliation|
+|Historical pn-secret-home::unit; current source has 22 unit tests|Mapped home paths, including declared_budget and null_mapping_refuses_bytes; no copied registry|
+|Historical pn-secret-home::public; tests/public.rs removed|declared_budget is now a source unit test; retire or reconcile the old registration, not its assertions|
+|pn-secret-home::integration; current tests/integration.rs|Keep external kernel_limits over the operations facade, including its isolated child|
+|Source lib.rs doctests: one positive and twelve compile-fail blocks|Preserve all controls with the local crate/facade paths; run built-in doctests separately from the 23 test functions|
 
-**Convention (Consumer reconciliation is part of landing)** · `conv:wdguide:memory-names` Rename the package and Rust crate to wallet-secret-memory and wallet_secret_memory, and its arithmetic dependency to wallet-credential-derivation and wallet_credential_derivation. The consumer reconciles every record, observation claim, claim inventory entry and harness registration naming a moved identity with its replacement or explicit retirement, including the tables here, its caller census, unsafe inventory and pin admission. No local guide edit performs that consumer work or authorizes an old owner claim to survive the move. Preserve test environment-variable strings as private fixture protocol, not execution-owner claims (`conv:wdguide:derivation-names`), (`dec:wframe:joint-moves`), (`open:wdesign:shared-boundary`).
+**Convention (Consumer reconciliation is part of landing)** · `conv:wdguide:memory-names` Rename the package and Rust crate to wallet-secret-memory and wallet_secret_memory, and its arithmetic dependency to wallet-credential-derivation and wallet_credential_derivation. The consumer reconciles every record, observation claim, claim inventory entry and harness registration naming a moved identity with its replacement or explicit retirement, including the tables here, its caller census, unsafe inventory and pin admission. No local guide edit performs that consumer work or authorizes an old owner claim to survive the move. Preserve test environment-variable strings as private fixture protocol, not execution-owner claims (`conv:wdguide:derivation-names`), (`dec:wframe:joint-moves`), (`open:wdesign:shared-boundary`). The supplied generator now imports OperationsProtection and OperationsCredential, establishes through for_credential after receiver acquisition, carries the operations types in entry and Production, and recognizes OperationsProtection::credential in its process test. At uptake map these imports through wallet_secret_memory::credential, map Error through the root, and map that source_item expectation to home::OperationsProtection::credential. The new compiled records catalogue passed to its shared command wrapper is consumer-owned and does not move. This compares the supplied caller only; the reported one-production-caller property still needs the consumer's whole-tree census.
 
 **Table (Closed difference set and owed evidence)** · `tab:wdguide:memory-differences`
 
@@ -147,13 +150,23 @@
 |Package and manifest|Destination package, explicit version/inheritance/lints; exact local dependency declarations|Manifest, closure and provenance audit|
 |Lint posture|The consumer's workspace lint table and its clippy disallowed-methods configuration do not move; this workspace's lints apply, and the two allow(clippy::disallowed_methods) attributes on the deliveries become inert|Review that only the two deliveries write protected bytes under (`spec:wdguide:memory-delivery`); any local method restriction is a separate practice decision|
 |Source placement|lib.rs implementation becomes home.rs; delivery and tests nest under home; crate:: private references become crate::home:: references|Forward item comparison and module compilation|
-|Role facade|New credential facade and root re-exports; Home/Staging/generate/import/complete visibility narrowed as tabled; item-local test-only dead-code expectations on generate, import and Staging|External surface controls; no byte accessor; each expectation fails when a non-test caller appears|
+|Role facade|Extract the confined OperationsProtection/OperationsCredential facade as tabled; retain private Protection/Home/complete and exact-test-only staging/generate/import; no compatibility alias|External surface controls and all source doctests; wallet_key's crate-only access follows (`spec:wdguide:memory-key-protection`)|
 |Arithmetic path|pn_credential_derivation becomes wallet_credential_derivation|Forward comparison and shared arithmetic evidence|
 |Private completion|Ownership becomes OwnershipRefused; unlock/unmap fields become unlock_failed/unmap_failed; matching patterns and exact Debug expectations follow, not boolean values|Full completion cases and representation comparison|
 |Identity|All mapped documentation, test claim, span and owner substitutions|Label gate and complete mapping comparison|
-|Test placement|External imports become private-module imports; child --exact filters gain home:: or home::delivery::, and kernel_limits becomes home::tests::kernel_limits; declared_budget gains a child_case wrapper; two integration inventory marks become unit|All 23 tests discovered and executed; assertions preserved; declared_budget declares its budget first in a fresh process|
+|Test placement|Private child filters gain home:: or home::delivery::; declared_budget keeps its existing child_case wrapper and unit label; kernel_limits keeps its external placement, filter and integration label with local credential imports|All 23 test functions discovered and executed with current assertions; preserve the additional thirteen doctests, including private-name and receiver-role refusals|
 |README and harness|Local labelled README, no template generator or registry|Paragraph/label examination and case reconciliation|
 |Socket bridge|New sealed module and feature, only to the designed extent|Lower callable contract adopted in (`dec:wdesign:primitive-access-admission`); conditional signatures in (`sig:wdguide:memory-key-transfer`); implementation authorized only within the joint landing under (`gate:wdguide:memory-key-implementation`); real transfer evidence held|
 |Wallet-key access|New implementation within the joint landing only|Contract adopted in (`dec:wdesign:primitive-access-admission`); conditional wallet_key signatures and custody use in (`guide:wdguide:memory-wallet-key`) and (`guide:wdguide:custody-execution`); construction authorized within the joint landing, with representation and production-use conditions retained under (`gate:wdguide:memory-key-implementation`)|
 
-**Specification (Destination README)** · `spec:wdguide:memory-readme` The future package README mints only guide:wdguide:memory-crate as its heading and distinct memory-crate-prefixed prose labels for scope, protected roles, public surface, holds and evidence, each citing this guide rather than copying consumer mints. Its source material is the supplied README/template; do not copy template generation or claim local regeneration. It distinguishes moved evidence from new bridge work and names no implemented production wallet executor until the held connection exists (`def:wdguide:memory-scope`), (`gate:wdguide:memory-move`).
+**Specification (Destination README)** · `spec:wdguide:memory-readme` The future package README mints only guide:wdguide:memory-crate as its heading and distinct memory-crate-prefixed prose labels for scope, protected roles, public surface, holds and evidence, each citing this guide rather than copying consumer mints. Its source material is the handover README; the earlier template is historical material only, and no current template identity is claimed. Do not copy template generation or claim local regeneration. It distinguishes moved evidence from new bridge work and names no implemented production wallet executor until the held connection exists (`def:wdguide:memory-scope`), (`gate:wdguide:memory-move`).
+
+**Table (Handover differences requiring joint reconciliation)** · `tab:wdguide:memory-handover-differences`
+
+|Difference beyond replacing the source pin|Disposition and evidence owed by both owners|
+|------------------------------------------|--------------------------------------------|
+|The wallet process's protection is established at process start by its hosting process, while the confined handover exposes only the two-page operations establishment|Settle the bootstrap placement under (`alg:wdesign:memory-budget`) and (`open:wdguide:signing-bootstrap`); the operations facade stays unchanged and wallet_key verifies through (`spec:wdguide:memory-key-protection`)|
+|The consumer's six inventory rows and cav:crypto:home-* Caveats name the moved sites|Consumer retires them with its old implementation at uptake; local rows record the destination's exact block bytes under locally minted Caveats (`cond:wdguide:memory-site-admission`)|
+|Former public budget control is now internal; kernel_limits now covers the operations facade; thirteen doctests constrain that facade|Accept the enumerated preservation mapping, including every assertion, child isolation and compiler refusal; do not recreate tests/public.rs or drop its moved control|
+|Current templates and harness registrations are absent from the handover input|Historical identities are recorded only for reconciliation; consumer supplies or reconciles current records, claim inventory and registrations before uptake under (`conv:wdguide:memory-names`)|
+|Generator imports, source_item expectation and compiled records catalogue changed|Consumer reconciles the caller, observation identities and whole-tree census; the generator and its support closure do not move|

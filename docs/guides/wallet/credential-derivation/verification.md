@@ -6,7 +6,7 @@
 
 **Claim (Finite bounds and constant representations)** · `claim:wdguide:derivation-bounds` bounds_and_representations supplies work factors 600001, zero and 4095, oversized borrowed inputs, short destinations and role inputs, and the existing one-byte-overlong cases; it checks Error::Bound and unchanged sentinel output. It also checks the exact Input and Output Debug strings and Error::Bound's Debug. Retain every existing case and assertion without broadening the claim to all dependency failures or all observation paths. These deliberate refusals supply negative evidence under (`sec:wpractice:preserved-properties`), not a newly adopted invariant or proof of a truthful external service (`cav:wpractice:mock-evidence`).
 
-**Fact (Pinned vector producer)** · `fact:wdguide:derivation-vector-producer` At consumer commit fd510bf154e00a4b4ed0c013bb5fc6f335c03242 the committed src/tests/vectors.rs names the consumer's ci/credential_vectors.py, present at that commit, as its producer, and the consumer's package README states that the producer uses Python hashlib and hmac without calling workspace code. No one has rerun that producer for this guide, so agreement between its output and the committed bytes is the consumer's record, not a local observation. Its first public input is attributed by that source to the RFC 7677 section 3 example; the other two are authored public fixtures. The intermediate key values and verifier strings are the producer's calculations, not a claim that the RFC publishes them. The generator is not moved by this guide, and no local regeneration command or tool is claimed. Preserve the vector file and its provenance comment unchanged, interpreting that comment's ci/ path relative to the consumer source tree (`fact:wdguide:derivation-source`).
+**Fact (Pinned vector producer)** · `fact:wdguide:derivation-vector-producer` The handover src/tests/vectors.rs attributes its committed public fixture values to the retired Python writer at consumer commit 1ced8a616489696479928e12f27a699f1242186e; its README names ci/credential_vectors.py there and the independent Python hashlib and hmac calculations, calling no workspace code. Byte comparison with the earlier baseline shows only the leading provenance comment changed, not the fixture values. This examination did not retrieve or execute the historical writer, so its independent production remains the consumer's record, not local regeneration. The first public input is attributed by the source to RFC 7677 section 3; the other two are authored fixtures. Intermediate keys and verifier strings are the producer's calculations, not a claim that the RFC publishes them. Preserve the current vector file and its historical provenance comment unchanged; neither writer nor a regeneration command moves here (`fact:wdguide:derivation-source`).
 
 **Caveat (The formatter covers only two verifier strings)** · `cav:wdguide:derivation-vector-coverage` The first vector uses 4096 rounds. Its salted, client, stored and server values are exercised, but its stored 4096-round verifier text is not passed through verifier: the test calls that formatter only when iterations equals 600000. Both authored 600000-round vectors exercise the full 135-byte output. Do not change the conditional, remove the first verifier text, or claim three formatter cases; the fixed formatter and general bounded derivation are deliberately different operations (`def:wdguide:derivation-primitives`), (`def:wdguide:derivation-verifier`), (`claim:wdguide:derivation-vectors`).
 
@@ -18,13 +18,15 @@
 
 **Table (Source-file SHA-256 baselines)** · `tab:wdguide:derivation-source-hashes`
 
-|Source path under package/|SHA-256 before re-homing|
-|--------------------------|------------------------|
-|Cargo.toml|8db44801b46e0195ce512cbb4f759f67a96b33805f48642bf7d4d274aa59e2bd|
-|README.md|d640c1c20d260a56917cb351f546e5ca171abbeeba9ccfe2e148361827ebfc11|
-|src/lib.rs|a79fd16f148a8a30056a34f757bacfccbfa907424abaa4cd94d648b8c3df58da|
-|src/tests.rs|08e47cd3a09ab18c4ee48bb8123e4600d378e933f2812152026b96b84b1fe8f0|
-|src/tests/vectors.rs|68801ffab0cffc530c58da06b28cf37d123335d9d9d2ea76478bc2aae260dea3|
+|Input relative to pn-handover-e46f5500|SHA-256 before re-homing|
+|--------------------------------------|------------------------|
+|packages/credential-derivation/Cargo.toml|8db44801b46e0195ce512cbb4f759f67a96b33805f48642bf7d4d274aa59e2bd|
+|packages/credential-derivation/README.md|d8969fb09b03f0720d5c230a5daeaad39800d0dc455e9201f3edb7b45166e8bd|
+|packages/credential-derivation/src/lib.rs|a79fd16f148a8a30056a34f757bacfccbfa907424abaa4cd94d648b8c3df58da|
+|packages/credential-derivation/src/tests.rs|08e47cd3a09ab18c4ee48bb8123e4600d378e933f2812152026b96b84b1fe8f0|
+|packages/credential-derivation/src/tests/vectors.rs|9ce52de9cab41947ebd632347fbd20c4a5b0cc7528d3d0908d3d5e6ab2540144|
+|Cargo.toml|7c9ef38c67185226de36c7ef9a31ce0ef5bc36a74302e80598530d00b3c6b434|
+|Cargo.lock|b1c3e17ff0536e23c2bd9ae37d0777b5417d30c387c6d6e7ddd1825dd49d84df|
 
 **Verification (Manifest and document differences are explicit)** · `verif:wdguide:derivation-rehome` Compare the destination manifest with (`listing:wdguide:derivation-manifest`) and the workspace change with its member-only scope; inspect the resolved lockfile separately as dependency-admission evidence. Compare all label and span occurrences with the mapping tables, and check that no consumer area or owner claim was minted locally. The package README must use its own prospective labels and cite this guide's statements rather than duplicating their mints. Confirm that no template generator, consumer harness registry, vector producer, alternate runner or unrelated source was copied. The comparison records differences, not approval of any changed arithmetic (`cav:wdguide:derivation-differences`), (`spec:wdguide:derivation-readme`).
 
