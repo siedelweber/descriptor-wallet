@@ -3237,9 +3237,11 @@ mod tests {
                 .unwrap()
                 .parse()
                 .unwrap();
+            let marker = format!("custody carrier case finished: {case}");
             std::thread::spawn(move || run_carrier_case(&case, budget))
                 .join()
                 .unwrap();
+            println!("{marker}");
             return;
         }
         let output = std::process::Command::new("python3")
@@ -3265,6 +3267,13 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{case}: {output:?}");
+            let marker = format!("custody carrier case finished: {case}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == marker),
+                "custody carrier case {case} missing marker: {output:?}"
+            );
         }
     }
 }

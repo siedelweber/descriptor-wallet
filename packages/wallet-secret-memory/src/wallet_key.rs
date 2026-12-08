@@ -1222,6 +1222,16 @@ mod tests {
         assert_eq!(report.outcome(), TransferOutcome::Complete);
     }
 
+    fn assert_child_finished(output: &std::process::Output, name: &str, case: &str) {
+        let marker = format!("wallet case finished: {name}:{case}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == marker),
+            "{name} child {case} missing marker: {output:?}"
+        );
+    }
+
     /// Concrete std streams exercise the closed leases on protected mappings.
     /// (´verif:wdguide:memory-transfer´)
     /// ´test:unit:wallet-transfer-cases´
@@ -1242,6 +1252,7 @@ mod tests {
         ];
         if let Ok(case) = std::env::var("WALLET_TRANSFER_CASE") {
             run_transfer_case(&case);
+            println!("wallet case finished: transfer:{case}");
             return;
         }
         for case in CASES {
@@ -1255,6 +1266,7 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(result.status.success(), "{case}: {result:?}");
+            assert_child_finished(&result, "transfer", case);
         }
     }
 
@@ -1546,6 +1558,7 @@ mod tests {
         ];
         if let Ok(case) = std::env::var("WALLET_WORKSPACE_CASE") {
             run_workspace_case(&case);
+            println!("wallet case finished: workspace:{case}");
             return;
         }
         for case in CASES {
@@ -1559,6 +1572,7 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(result.status.success(), "{case}: {result:?}");
+            assert_child_finished(&result, "workspace", case);
         }
     }
 
@@ -1722,6 +1736,7 @@ mod tests {
         ];
         if let Ok(case) = std::env::var("WALLET_KEY_CASE") {
             run_case(&case);
+            println!("wallet case finished: key:{case}");
             return;
         }
         for case in CASES {
@@ -1735,6 +1750,7 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(result.status.success(), "{case}: {result:?}");
+            assert_child_finished(&result, "key", case);
         }
     }
 
