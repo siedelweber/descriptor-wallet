@@ -78,4 +78,5 @@
 
 mod home;
 pub use home::{Error, credential};
+pub mod socket;
 pub mod wallet_key;

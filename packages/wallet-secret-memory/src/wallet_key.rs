@@ -132,14 +132,80 @@
 //!     let _ = handle.input();
 //! }
 //! ```
+//!
+//! The bridge accepts only its sealed socket halves and keeps both loans on
+//! the wallet thread. (´verif:wdguide:memory-transfer´)
+//! ```compile_fail,E0277
+//! use std::io::Write;
+//! use wallet_secret_memory::wallet_key::ScalarOutbound;
+//! fn arbitrary<W: Write>(lease: &mut ScalarOutbound<'_>, writer: &mut W) { let _ = lease.write_to(writer); }
+//! ```
+//! ```compile_fail,E0277
+//! use std::io::Read;
+//! use wallet_secret_memory::wallet_key::ScalarInbound;
+//! fn arbitrary<R: Read>(lease: &mut ScalarInbound<'_>, reader: &mut R) { let _ = lease.read_from(reader); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::ScalarOutbound;
+//! fn require_send<T: Send>() {}
+//! fn refuse() { require_send::<ScalarOutbound<'static>>(); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::ScalarOutbound;
+//! fn require_sync<T: Sync>() {}
+//! fn refuse() { require_sync::<ScalarOutbound<'static>>(); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::ScalarInbound;
+//! fn require_send<T: Send>() {}
+//! fn refuse() { require_send::<ScalarInbound<'static>>(); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::ScalarInbound;
+//! fn require_sync<T: Sync>() {}
+//! fn refuse() { require_sync::<ScalarInbound<'static>>(); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::socket::StdUnixWriteHalf;
+//! use wallet_secret_memory::wallet_key::ScalarOutbound;
+//! fn require_send<T: Send>(_: T) {}
+//! fn refuse(lease: &mut ScalarOutbound<'_>, half: &mut StdUnixWriteHalf<'_>) { require_send(lease.write_to(half)); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::socket::StdUnixWriteHalf;
+//! use wallet_secret_memory::wallet_key::ScalarOutbound;
+//! fn require_sync<T: Sync>(_: &T) {}
+//! fn refuse(lease: &mut ScalarOutbound<'_>, half: &mut StdUnixWriteHalf<'_>) { require_sync(&lease.write_to(half)); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::socket::StdUnixReadHalf;
+//! use wallet_secret_memory::wallet_key::ScalarInbound;
+//! fn require_send<T: Send>(_: T) {}
+//! fn refuse(lease: &mut ScalarInbound<'_>, half: &mut StdUnixReadHalf<'_>) { require_send(lease.read_from(half)); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::socket::StdUnixReadHalf;
+//! use wallet_secret_memory::wallet_key::ScalarInbound;
+//! fn require_sync<T: Sync>(_: &T) {}
+//! fn refuse(lease: &mut ScalarInbound<'_>, half: &mut StdUnixReadHalf<'_>) { require_sync(&lease.read_from(half)); }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::{TransferOutcome, TransferReport};
+//! fn forge() -> TransferReport { TransferReport { accepted: 0, outcome: TransferOutcome::Complete } }
+//! ```
 
 use crate::Error;
 use crate::home::{Home, Protection, WalletFailure, WalletRole};
+use crate::socket::{SocketReadHalf, SocketWriteHalf, sealed};
 use std::ffi::{c_int, c_uchar, c_void};
+use std::future::Future;
+use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, align_of, size_of};
+use std::pin::Pin;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::task::{Context as TaskContext, Poll};
 use zeroize::Zeroize;
 
 // Element shapes are declarations only; their fields never allocate native storage.
@@ -628,6 +694,34 @@ pub enum Completion {
     Erased { unlock: Release, unmap: Release },
 }
 
+/// Closed progress classification for one scalar transfer invocation.
+/// (´def:wdguide:memory-key-transfer-report´)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferOutcome {
+    Complete,
+    ProtocolMismatch,
+    OwnershipRefused,
+    Incomplete,
+}
+
+/// Public control report without a byte or socket view.
+/// (´def:wdguide:memory-key-transfer-report´)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferReport {
+    accepted: u8,
+    outcome: TransferOutcome,
+}
+
+impl TransferReport {
+    pub fn accepted(&self) -> u8 {
+        self.accepted
+    }
+
+    pub fn outcome(&self) -> TransferOutcome {
+        self.outcome
+    }
+}
+
 /// Exact identity of two complete scalars of the same role.
 /// (´alg:wdguide:memory-key-compare´)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -712,7 +806,11 @@ impl ScalarOwner {
         }
         self.home.scalar_mut()?;
         self.lent = true;
-        Ok(ScalarOutbound { _owner: self })
+        Ok(ScalarOutbound {
+            _owner: self,
+            invoked: false,
+            progress: 0,
+        })
     }
 
     fn inbound(&mut self) -> Result<ScalarInbound<'_>, Error> {
@@ -721,7 +819,11 @@ impl ScalarOwner {
         }
         self.home.scalar_mut()?;
         self.lent = true;
-        Ok(ScalarInbound { _owner: self })
+        Ok(ScalarInbound {
+            _owner: self,
+            invoked: false,
+            progress: 0,
+        })
     }
 }
 
@@ -737,12 +839,247 @@ pub struct ScalarIn<'a> {
 /// (´sig:wdguide:memory-key-scalars´)
 pub struct ScalarOutbound<'a> {
     _owner: &'a mut ScalarOwner,
+    invoked: bool,
+    progress: u8,
 }
 
 /// The owner-retained inbound loan of a restoration destination.
 /// (´sig:wdguide:memory-key-scalars´)
 pub struct ScalarInbound<'a> {
     _owner: &'a mut ScalarOwner,
+    invoked: bool,
+    progress: u8,
+}
+
+impl<'a> ScalarOutbound<'a> {
+    /// Begin the one whole-field transfer before returning its borrowing future.
+    /// (´alg:wdguide:memory-std-poll´)
+    pub fn write_to<'b, H: SocketWriteHalf>(
+        &'b mut self,
+        half: &'b mut H,
+    ) -> impl Future<Output = TransferReport> + 'b
+    where
+        'a: 'b,
+    {
+        let valid = !self.invoked
+            && self._owner.lent
+            && self._owner.state == ScalarState::Fresh
+            && self._owner.received == 32
+            && self.progress < 32;
+        self.invoked = true;
+        StdWriteFuture {
+            lease: self,
+            half,
+            valid,
+            finished: None,
+        }
+    }
+}
+
+impl<'a> ScalarInbound<'a> {
+    /// Begin the one whole-field transfer before returning its borrowing future.
+    /// (´alg:wdguide:memory-std-poll´)
+    pub fn read_from<'b, H: SocketReadHalf>(
+        &'b mut self,
+        half: &'b mut H,
+    ) -> impl Future<Output = TransferReport> + 'b
+    where
+        'a: 'b,
+    {
+        let valid = !self.invoked
+            && self._owner.lent
+            && self._owner.state == ScalarState::Restoration
+            && self._owner.received == usize::from(self.progress)
+            && self.progress < 32;
+        self.invoked = true;
+        StdReadFuture {
+            lease: self,
+            half,
+            valid,
+            finished: None,
+        }
+    }
+}
+
+fn transfer_finish(
+    finished: &mut Option<TransferReport>,
+    progress: u8,
+    outcome: TransferOutcome,
+) -> Poll<TransferReport> {
+    let report = TransferReport {
+        accepted: progress.min(32),
+        outcome,
+    };
+    *finished = Some(report);
+    Poll::Ready(report)
+}
+
+fn access_outcome(cause: Error) -> TransferOutcome {
+    match cause {
+        Error::Mapping | Error::Process => TransferOutcome::OwnershipRefused,
+        _ => TransferOutcome::ProtocolMismatch,
+    }
+}
+
+struct StdWriteFuture<'b, 'a, H> {
+    lease: &'b mut ScalarOutbound<'a>,
+    half: &'b mut H,
+    valid: bool,
+    finished: Option<TransferReport>,
+}
+
+impl<H: SocketWriteHalf> Future for StdWriteFuture<'_, '_, H> {
+    type Output = TransferReport;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(report) = this.finished {
+            return Poll::Ready(report);
+        }
+        if !this.valid {
+            return transfer_finish(
+                &mut this.finished,
+                this.lease.progress,
+                TransferOutcome::ProtocolMismatch,
+            );
+        }
+        loop {
+            let progress = usize::from(this.lease.progress);
+            let bytes = match this.lease._owner.home.scalar_mut() {
+                Ok(bytes) => bytes,
+                Err(cause) => {
+                    return transfer_finish(
+                        &mut this.finished,
+                        this.lease.progress,
+                        access_outcome(cause),
+                    );
+                }
+            };
+            let Some(remaining) = bytes.get(progress..32) else {
+                return transfer_finish(
+                    &mut this.finished,
+                    this.lease.progress,
+                    TransferOutcome::ProtocolMismatch,
+                );
+            };
+            let result = sealed::WriteHalf::write_once(this.half, remaining);
+            match result {
+                Ok(0) => {
+                    return transfer_finish(
+                        &mut this.finished,
+                        this.lease.progress,
+                        TransferOutcome::Incomplete,
+                    );
+                }
+                Ok(count) => {
+                    let Some(next) = progress.checked_add(count).filter(|next| *next <= 32) else {
+                        return transfer_finish(
+                            &mut this.finished,
+                            this.lease.progress,
+                            TransferOutcome::ProtocolMismatch,
+                        );
+                    };
+                    this.lease.progress = u8::try_from(next).unwrap_or(32);
+                    if next == 32 {
+                        return transfer_finish(
+                            &mut this.finished,
+                            this.lease.progress,
+                            TransferOutcome::Complete,
+                        );
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    return transfer_finish(
+                        &mut this.finished,
+                        this.lease.progress,
+                        TransferOutcome::Incomplete,
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct StdReadFuture<'b, 'a, H> {
+    lease: &'b mut ScalarInbound<'a>,
+    half: &'b mut H,
+    valid: bool,
+    finished: Option<TransferReport>,
+}
+
+impl<H: SocketReadHalf> Future for StdReadFuture<'_, '_, H> {
+    type Output = TransferReport;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(report) = this.finished {
+            return Poll::Ready(report);
+        }
+        if !this.valid {
+            return transfer_finish(
+                &mut this.finished,
+                this.lease.progress,
+                TransferOutcome::ProtocolMismatch,
+            );
+        }
+        loop {
+            let progress = usize::from(this.lease.progress);
+            let bytes = match this.lease._owner.home.scalar_mut() {
+                Ok(bytes) => bytes,
+                Err(cause) => {
+                    return transfer_finish(
+                        &mut this.finished,
+                        this.lease.progress,
+                        access_outcome(cause),
+                    );
+                }
+            };
+            let Some(remaining) = bytes.get_mut(progress..32) else {
+                return transfer_finish(
+                    &mut this.finished,
+                    this.lease.progress,
+                    TransferOutcome::ProtocolMismatch,
+                );
+            };
+            let result = sealed::ReadHalf::read_once(this.half, remaining);
+            match result {
+                Ok(0) => {
+                    return transfer_finish(
+                        &mut this.finished,
+                        this.lease.progress,
+                        TransferOutcome::Incomplete,
+                    );
+                }
+                Ok(count) => {
+                    let Some(next) = progress.checked_add(count).filter(|next| *next <= 32) else {
+                        return transfer_finish(
+                            &mut this.finished,
+                            this.lease.progress,
+                            TransferOutcome::ProtocolMismatch,
+                        );
+                    };
+                    this.lease.progress = u8::try_from(next).unwrap_or(32);
+                    this.lease._owner.received = next;
+                    if next == 32 {
+                        return transfer_finish(
+                            &mut this.finished,
+                            this.lease.progress,
+                            TransferOutcome::Complete,
+                        );
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    return transfer_finish(
+                        &mut this.finished,
+                        this.lease.progress,
+                        TransferOutcome::Incomplete,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// A full scalar acquired for wallet custody.
@@ -831,6 +1168,10 @@ mod tests {
     use crate::home::{
         establish_wallet_test, wallet_fault_test, wallet_reserved_test, wallet_unmap_attempts_test,
     };
+    use crate::socket::{StdTcpReadHalf, StdTcpWriteHalf, StdUnixReadHalf, StdUnixWriteHalf};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::net::UnixStream;
 
     fn protection() -> KeyProtection {
         establish_wallet_test(65_536).unwrap();
@@ -850,12 +1191,278 @@ mod tests {
         scalar
     }
 
+    fn fresh_with(protection: &KeyProtection, bytes: [u8; 32]) -> FullScalar {
+        ScalarOwner::generate_with(protection, |region| {
+            region.copy_from_slice(&bytes);
+            Ok(())
+        })
+        .map(FullScalar)
+        .unwrap_or_else(|failure| panic!("fresh scalar: {:?}", failure.cause()))
+    }
+
     fn filled_xonly(protection: &KeyProtection, bytes: [u8; 32]) -> XOnlyScalar {
         let mut scalar = XOnlyScalar::restoration_destination(protection)
             .unwrap_or_else(|failure| panic!("destination: {:?}", failure.cause()));
         scalar.0.home.scalar_mut().unwrap().copy_from_slice(&bytes);
         scalar.0.received = 32;
         scalar
+    }
+
+    fn ready(future: impl Future<Output = TransferReport>) -> TransferReport {
+        let mut future = std::pin::pin!(future);
+        let mut context = TaskContext::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(report) => report,
+            Poll::Pending => panic!("a std socket future cannot suspend"),
+        }
+    }
+
+    fn transferred(report: TransferReport) {
+        assert_eq!(report.accepted(), 32);
+        assert_eq!(report.outcome(), TransferOutcome::Complete);
+    }
+
+    /// Concrete std streams exercise the closed leases on protected mappings.
+    /// (´verif:wdguide:memory-transfer´)
+    /// ´test:unit:wallet-transfer-cases´
+    #[test]
+    fn wallet_transfer_cases() {
+        const CASES: &[&str] = &[
+            "unix-out",
+            "unix-in",
+            "tcp-out",
+            "tcp-in",
+            "pieces",
+            "early-close",
+            "closed-peer",
+            "would-block",
+            "unpolled",
+            "direction",
+            "ownership",
+        ];
+        if let Ok(case) = std::env::var("WALLET_TRANSFER_CASE") {
+            run_transfer_case(&case);
+            return;
+        }
+        for case in CASES {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "wallet_key::tests::wallet_transfer_cases",
+                    "--nocapture",
+                ])
+                .env("WALLET_TRANSFER_CASE", case)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{case}: {result:?}");
+        }
+    }
+
+    fn run_transfer_case(case: &str) {
+        let protection = protection();
+        let fixture = [0x5a; 32];
+        match case {
+            "unix-out" => {
+                let (mut local, mut peer) = UnixStream::pair().unwrap();
+                let mut scalar = fresh_with(&protection, fixture);
+                let mut lease = scalar.outbound().unwrap();
+                let mut half = StdUnixWriteHalf::new(&mut local);
+                {
+                    let future = lease.write_to(&mut half);
+                    let mut future = std::pin::pin!(future);
+                    let mut context = TaskContext::from_waker(std::task::Waker::noop());
+                    let first = future.as_mut().poll(&mut context);
+                    assert_eq!(
+                        first,
+                        Poll::Ready(TransferReport {
+                            accepted: 32,
+                            outcome: TransferOutcome::Complete
+                        })
+                    );
+                    assert_eq!(future.as_mut().poll(&mut context), first);
+                }
+                let mut received = [0; 32];
+                peer.read_exact(&mut received).unwrap();
+                assert_eq!(received, fixture);
+                let replay = ready(lease.write_to(&mut half));
+                assert_eq!(replay.outcome(), TransferOutcome::ProtocolMismatch);
+                assert_eq!(replay.accepted(), 32);
+                let _ = lease;
+                assert_eq!(scalar.complete().unmap(), Release::Confirmed);
+            }
+            "unix-in" | "pieces" => {
+                let (mut local, mut peer) = UnixStream::pair().unwrap();
+                if case == "pieces" {
+                    peer.write_all(&fixture[..7]).unwrap();
+                    peer.write_all(&fixture[7..]).unwrap();
+                } else {
+                    peer.write_all(&fixture).unwrap();
+                }
+                let mut scalar = FullScalar::restoration_destination(&protection)
+                    .unwrap_or_else(|failure| panic!("destination: {:?}", failure.cause()));
+                let mut lease = scalar.inbound().unwrap();
+                let mut half = StdUnixReadHalf::new(&mut local);
+                transferred(ready(lease.read_from(&mut half)));
+                assert_eq!(lease.progress, 32);
+                let replay = ready(lease.read_from(&mut half));
+                assert_eq!(replay.outcome(), TransferOutcome::ProtocolMismatch);
+                assert_eq!(replay.accepted(), 32);
+                let _ = lease;
+                assert!(scalar.scalar_in().is_ok());
+                assert_eq!(scalar.0.home.scalar_region(true).unwrap(), fixture);
+                assert_eq!(scalar.complete().unmap(), Release::Confirmed);
+            }
+            "tcp-out" | "tcp-in" => {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                if case == "tcp-out" {
+                    let mut scalar = fresh_with(&protection, fixture);
+                    let mut lease = scalar.outbound().unwrap();
+                    transferred(ready(lease.write_to(&mut StdTcpWriteHalf::new(&mut local))));
+                    let mut received = [0; 32];
+                    peer.read_exact(&mut received).unwrap();
+                    assert_eq!(received, fixture);
+                    let _ = lease;
+                    assert_eq!(scalar.complete().unmap(), Release::Confirmed);
+                } else {
+                    peer.write_all(&fixture).unwrap();
+                    let mut scalar = FullScalar::restoration_destination(&protection)
+                        .unwrap_or_else(|failure| panic!("destination: {:?}", failure.cause()));
+                    let mut lease = scalar.inbound().unwrap();
+                    transferred(ready(lease.read_from(&mut StdTcpReadHalf::new(&mut local))));
+                    let _ = lease;
+                    assert_eq!(scalar.0.home.scalar_region(true).unwrap(), fixture);
+                    assert_eq!(scalar.complete().unmap(), Release::Confirmed);
+                }
+            }
+            "early-close" | "would-block" => {
+                let (mut local, mut peer) = UnixStream::pair().unwrap();
+                peer.write_all(&fixture[..7]).unwrap();
+                if case == "early-close" {
+                    peer.shutdown(std::net::Shutdown::Write).unwrap();
+                } else {
+                    local.set_nonblocking(true).unwrap();
+                }
+                let mut scalar = FullScalar::restoration_destination(&protection)
+                    .unwrap_or_else(|failure| panic!("destination: {:?}", failure.cause()));
+                let mut lease = scalar.inbound().unwrap();
+                let report = ready(lease.read_from(&mut StdUnixReadHalf::new(&mut local)));
+                assert_eq!(
+                    report,
+                    TransferReport {
+                        accepted: 7,
+                        outcome: TransferOutcome::Incomplete
+                    }
+                );
+                assert_eq!(lease.progress, 7);
+                assert_eq!(lease._owner.received, 7);
+                let _ = lease;
+                assert!(matches!(scalar.scalar_in(), Err(Error::Size)));
+                assert_eq!(scalar.complete().unmap(), Release::Confirmed);
+            }
+            "closed-peer" => {
+                let (mut local, peer) = UnixStream::pair().unwrap();
+                drop(peer);
+                let mut scalar = fresh_with(&protection, fixture);
+                let mut lease = scalar.outbound().unwrap();
+                let report = ready(lease.write_to(&mut StdUnixWriteHalf::new(&mut local)));
+                assert_eq!(
+                    report,
+                    TransferReport {
+                        accepted: 0,
+                        outcome: TransferOutcome::Incomplete
+                    }
+                );
+                assert_eq!(lease.progress, 0);
+                let _ = lease;
+                assert_eq!(scalar.complete().unmap(), Release::Confirmed);
+            }
+            "unpolled" => {
+                let (mut local, mut peer) = UnixStream::pair().unwrap();
+                let mut scalar = fresh_with(&protection, fixture);
+                let mut lease = scalar.outbound().unwrap();
+                let mut half = StdUnixWriteHalf::new(&mut local);
+                let future = lease.write_to(&mut half);
+                drop(future);
+                assert!(lease.invoked);
+                assert_eq!(lease.progress, 0);
+                let replay = ready(lease.write_to(&mut half));
+                assert_eq!(
+                    replay,
+                    TransferReport {
+                        accepted: 0,
+                        outcome: TransferOutcome::ProtocolMismatch
+                    }
+                );
+                peer.set_nonblocking(true).unwrap();
+                let mut received = [0; 1];
+                assert_eq!(
+                    peer.read(&mut received).unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+                let _ = lease;
+                assert_eq!(scalar.complete().unmap(), Release::Confirmed);
+            }
+            "direction" => {
+                let (mut local, mut peer) = UnixStream::pair().unwrap();
+                let mut fresh = fresh_with(&protection, fixture);
+                fresh.0.lent = true;
+                let mut wrong_in = ScalarInbound {
+                    _owner: &mut fresh.0,
+                    invoked: false,
+                    progress: 0,
+                };
+                assert_eq!(
+                    ready(wrong_in.read_from(&mut StdUnixReadHalf::new(&mut local))).outcome(),
+                    TransferOutcome::ProtocolMismatch
+                );
+                let mut restoration = FullScalar::restoration_destination(&protection)
+                    .unwrap_or_else(|failure| panic!("destination: {:?}", failure.cause()));
+                restoration.0.lent = true;
+                let mut wrong_out = ScalarOutbound {
+                    _owner: &mut restoration.0,
+                    invoked: false,
+                    progress: 0,
+                };
+                assert_eq!(
+                    ready(wrong_out.write_to(&mut StdUnixWriteHalf::new(&mut local))).outcome(),
+                    TransferOutcome::ProtocolMismatch
+                );
+                peer.set_nonblocking(true).unwrap();
+                let mut received = [0; 1];
+                assert_eq!(
+                    peer.read(&mut received).unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+                let _ = (wrong_in, wrong_out);
+                assert_eq!(fresh.complete().unmap(), Release::Confirmed);
+                assert_eq!(restoration.complete().unmap(), Release::Confirmed);
+            }
+            "ownership" => {
+                let (mut local, mut peer) = UnixStream::pair().unwrap();
+                let mut scalar = fresh_with(&protection, fixture);
+                let mut lease = scalar.outbound().unwrap();
+                wallet_fault_test("ownership");
+                let report = ready(lease.write_to(&mut StdUnixWriteHalf::new(&mut local)));
+                assert_eq!(
+                    report,
+                    TransferReport {
+                        accepted: 0,
+                        outcome: TransferOutcome::OwnershipRefused
+                    }
+                );
+                peer.set_nonblocking(true).unwrap();
+                let mut received = [0; 1];
+                assert_eq!(
+                    peer.read(&mut received).unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+                let _ = lease;
+                assert_eq!(scalar.complete(), Completion::OwnershipRefused);
+            }
+            _ => panic!("unknown case: {case}"),
+        }
     }
 
     /// Checked arithmetic has the same meaning for distinct declared realizations.
