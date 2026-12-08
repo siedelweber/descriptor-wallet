@@ -61,6 +61,7 @@ class Candidate:
     safety: str | None
     caveat: str | None
     reason: str | None
+    foreign: dict | None = None
 
 
 class Refusal(Exception):
@@ -398,18 +399,27 @@ class FunctionScope:
 
 class SourceAnalyzer:
     def __init__(self, path: str, source: bytes, module: tuple[str, ...],
-                 target_kind: str, load: Callable[[str], bytes]):
+                 target_kind: str, load: Callable[[str], bytes],
+                 package: str = "", library: bool = False,
+                 private: bool = True, conditional: bool = False,
+                 owner_fault: str | None = None):
         self.path = path
         self.source = source
         self.tokens, self.comments, self.match = lex(source, path)
         self.module = module
         self.target_kind = target_kind
         self.load = load
+        self.package = package
+        self.library = library
+        self.private = private
+        self.conditional = conditional
+        self.owner_fault = owner_fault
         self.functions: list[FunctionScope] = []
         self.macros: list[tuple[int, int]] = []
         self.externs: list[tuple[int, int]] = []
         self.findings: list[Finding] = []
-        self.references: list[tuple[str, tuple[str, ...], str]] = []
+        self.references: list[tuple[str, tuple[str, ...], str, bool, bool, str | None]] = []
+        self.foreign: dict[int, dict] = {}
 
     def _fault(self, attributes, inherited, path):
         if inherited == "UnsupportedOwner" or path.startswith("benches/") or "/benches/" in path:
@@ -426,8 +436,10 @@ class SourceAnalyzer:
             cursor = self.match[cursor] - 1
         return cursor >= 0 and self.tokens[cursor].value == "pub"
 
-    def _reference(self, value: str, kind: str, module: tuple[str, ...]):
-        self.references.append((value, module, kind))
+    def _reference(self, value: str, kind: str, module: tuple[str, ...],
+                   private: bool = True, conditional: bool = False,
+                   fault: str | None = None):
+        self.references.append((value, module, kind, private, conditional, fault))
 
     def _body(self, index: int, end: int):
         cursor = index
@@ -443,8 +455,195 @@ class SourceAnalyzer:
                 cursor += 1
         return None, end
 
+    def _foreign_safety(self, boundary: int):
+        lines = []
+        position = boundary
+        for comment in reversed(self.comments):
+            if comment.end > position:
+                continue
+            if comment.kind != "line" or self.source[comment.end:position].strip():
+                break
+            lines.insert(0, comment.text)
+            position = comment.start
+        if not lines or not lines[0].startswith("// SAFETY:"):
+            return None, None
+        argument = [lines[0][len("// SAFETY:"):].removeprefix(" ").rstrip("\r")]
+        argument.extend(line[2:].removeprefix(" ").rstrip("\r") for line in lines[1:])
+        normalized = " ".join(argument)
+        caveat = re.search(r"\(´(cav:[^´]+)´\)", normalized)
+        return normalized, caveat.group(1) if caveat else None
+
+    def _foreign_members(self, first: int, last: int):
+        tokens = self.tokens
+        cursor = first
+        members = []
+        names = set()
+        links = set()
+        while cursor < last:
+            attributes = []
+            while cursor < last and tokens[cursor].value == "#":
+                parsed = _attribute(tokens, self.match, cursor)
+                if parsed is None or cursor + 1 < last and tokens[cursor + 1].value == "!":
+                    return None
+                value, after, _, _ = parsed
+                attributes.append(value)
+                cursor = after
+            if cursor >= last:
+                return None
+            if tokens[cursor].value == "pub":
+                return None
+            kind = tokens[cursor].value
+            if kind not in ("fn", "static") or cursor + 1 >= last:
+                return None
+            name_token = tokens[cursor + 1]
+            if name_token.kind != "id":
+                return None
+            name = name_token.value
+            if len(attributes) != 1:
+                return None
+            link = re.fullmatch(r'link_name="([\x20-\x21\x23-\x5b\x5d-\x7e]+)"', attributes[0])
+            if link is None:
+                return None
+            symbol = link.group(1)
+            if name in names or symbol in links:
+                return None
+            names.add(name)
+            links.add(symbol)
+            cursor += 2
+            if kind == "fn":
+                if cursor < last and tokens[cursor].value == "<":
+                    cursor += 1
+                    if cursor >= last or tokens[cursor].value == ">":
+                        return None
+                    while cursor < last and tokens[cursor].value != ">":
+                        if tokens[cursor].kind != "lifetime":
+                            return None
+                        cursor += 1
+                        if cursor < last and tokens[cursor].value == ":":
+                            cursor += 1
+                            if cursor >= last or tokens[cursor].kind != "lifetime":
+                                return None
+                            cursor += 1
+                            while cursor + 1 < last and tokens[cursor].value == "+":
+                                cursor += 1
+                                if tokens[cursor].kind != "lifetime":
+                                    return None
+                                cursor += 1
+                        if cursor < last and tokens[cursor].value == ",":
+                            cursor += 1
+                        elif cursor < last and tokens[cursor].value != ">":
+                            return None
+                    if cursor >= last or tokens[cursor].value != ">":
+                        return None
+                    cursor += 1
+                if cursor >= last or tokens[cursor].value != "(":
+                    return None
+                parameter_end = self.match[cursor]
+                if parameter_end >= last:
+                    return None
+                if any(token.value == "..." for token in tokens[cursor:parameter_end + 1]):
+                    return None
+                # The lexer emits three punctuators for a variadic argument.
+                if "..." in _tokens(tokens, cursor, parameter_end + 1):
+                    return None
+                cursor = parameter_end + 1
+                if cursor + 1 < last and tokens[cursor].value == "-" and tokens[cursor + 1].value == ">":
+                    cursor += 2
+                    if cursor >= last or tokens[cursor].value in (";", "where", "{"):
+                        return None
+                elif cursor >= last or tokens[cursor].value != ";":
+                    return None
+            else:
+                if cursor >= last or tokens[cursor].value != ":":
+                    return None
+                cursor += 1
+                if cursor >= last or tokens[cursor].value == ";":
+                    return None
+            while cursor < last and tokens[cursor].value != ";":
+                if tokens[cursor].value in ("where", "{", "}", "="):
+                    return None
+                if tokens[cursor].value in ("(", "["):
+                    cursor = self.match[cursor] + 1
+                else:
+                    cursor += 1
+            if cursor >= last:
+                return None
+            cursor += 1
+            members.append({"kind": kind, "name": name, "link_name": symbol})
+        return members or None
+
+    def _foreign_block(self, unsafe_index: int, attributes: list[str], offsets: list[int],
+                       module: tuple[str, ...], context: str, inherited: str | None,
+                       private: bool, conditional: bool, visibility: bool):
+        tokens = self.tokens
+        extern_index = unsafe_index + 1
+        abi_index = extern_index + 1
+        body_index = abi_index + int(abi_index < len(tokens) and tokens[abi_index].kind == "literal")
+        if body_index >= len(tokens) or tokens[body_index].value != "{":
+            return None
+        end = self.match[body_index]
+        first = offsets[0] if offsets else tokens[unsafe_index].start
+        safety, caveat = self._foreign_safety(first)
+        reason = None
+        expectation = [item for item in attributes if item.startswith("expect(")]
+        if len(expectation) == 1:
+            found = re.fullmatch(r'expect\(unsafe_code,reason="([\x20-\x21\x23-\x5b\x5d-\x7e]+)"\)', expectation[0])
+            if found:
+                reason = found.group(1)
+        for attr, offset in zip(attributes, offsets):
+            self._lint_attr(attr, offset, False, item_extern=True)
+        roster = self._foreign_members(body_index + 1, end)
+        member_public = any(tokens[i].value == "pub" for i in range(body_index + 1, end))
+        member_conditional = False
+        for i in range(body_index + 1, end):
+            if tokens[i].value == "#":
+                parsed = _attribute(tokens, self.match, i)
+                if parsed:
+                    self._lint_attr(parsed[0], parsed[2], False)
+                    if parsed[0].startswith(("cfg(", "cfg_attr(")):
+                        member_conditional = True
+        floor = max((token.end for token in tokens if token.end <= first), default=0)
+        doc_attached = any(comment.kind == "doc" and
+                           comment.text.startswith(("///", "/**")) and
+                           floor <= comment.start and comment.end <= tokens[unsafe_index].start
+                           for comment in self.comments)
+        inner_doc = any(comment.kind == "doc" and
+                        comment.text.startswith(("//!", "/*!")) and
+                        tokens[body_index].end <= comment.start and
+                        comment.end <= tokens[end].start for comment in self.comments)
+        fault = self._fault(attributes, inherited, self.path)
+        if (context not in ("module", "inline") or not private or visibility or
+                not self.library or self.package != "wallet-custody" or
+                self.path != "packages/wallet-custody/src/execution.rs" or
+                not module or module[0] != "execution" or member_public or conditional or
+                any(item.startswith(("cfg(", "cfg_attr(")) for item in attributes)):
+            fault = fault or "UnsupportedOwner"
+        if abi_index >= len(tokens) or tokens[abi_index].value != '"C"' or roster is None or \
+                doc_attached or inner_doc or any(not (item.startswith(("cfg(", "cfg_attr(")) or
+                                         item.startswith(("expect(", "allow(", "warn(")) and
+                                         "unsafe_code" in item) for item in attributes):
+            if fault != "TestSite":
+                fault = "UnsupportedForm"
+        if any(token.value == "unsafe" for token in tokens[body_index + 1:end]):
+            if fault != "TestSite":
+                fault = "UnsupportedForm"
+        if member_public and fault != "TestSite":
+            fault = "UnsupportedOwner"
+        if member_conditional and fault != "TestSite":
+            fault = "UnsupportedOwner"
+        self.foreign[unsafe_index] = {
+            "form": "extern-block" if fault is None else
+                    "test" if fault == "TestSite" else
+                    "owner" if fault == "UnsupportedOwner" else "unsupported",
+            "crate": self.package, "module": "::".join(module), "abi": "C",
+            "members": roster, "declaration": self.source[first:tokens[end].end].decode("utf-8"),
+            "safety": safety, "caveat": caveat, "reason": reason,
+            "last": end,
+        }
+        return end
+
     def _lint_attr(self, text: str, offset: int, item_function: bool,
-                   inside_function: bool = False):
+                   inside_function: bool = False, item_extern: bool = False):
         checked = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
         if checked.startswith("cfg_attr(") and any(name in checked for name in
                  ("unsafe_code", "unsafe_op_in_unsafe_fn", "unfulfilled_lint_expectations")):
@@ -462,19 +661,24 @@ class SourceAnalyzer:
         if level in ("allow", "warn", "expect") and "rust_2024_compatibility" in names:
             self.findings.append(Finding("BroadException", self.path, offset,
                                          "lint group weakens unsafe_op_in_unsafe_fn"))
-        if "unsafe_code" in names and level in ("allow", "warn", "expect") and not item_function:
+        if "unsafe_code" in names and level in ("allow", "warn", "expect") and not item_function and not (item_extern and level == "expect"):
             code = "ExceptionMismatch" if inside_function and level == "expect" else "BroadException"
             self.findings.append(Finding(code, self.path, offset,
                                          "unsafe_code exception is not on its owning item"))
         if names.intersection({"unsafe_op_in_unsafe_fn", "unfulfilled_lint_expectations"}) and level in ("allow", "warn", "expect"):
             self.findings.append(Finding("BroadException", self.path, offset,
                                          "protected lint weakened"))
-        if "unsafe_code" in names and level in ("allow", "warn") and item_function:
+        if "unsafe_code" in names and level in ("allow", "warn") and (item_function or item_extern):
             self.findings.append(Finding("BroadException", self.path, offset,
                                          "unsafe_code allow or warning"))
 
     def scan_scope(self, start: int, end: int, module: tuple[str, ...],
-                   context: str = "module", inherited: str | None = None):
+                   context: str = "module", inherited: str | None = None,
+                   private: bool | None = None, conditional: bool | None = None):
+        if private is None:
+            private = self.private
+        if conditional is None:
+            conditional = self.conditional
         index = start
         tokens = self.tokens
         while index + 2 < end and tokens[index].value == "#" and tokens[index + 1].value == "!":
@@ -483,6 +687,8 @@ class SourceAnalyzer:
                 break
             value, after, offset, _ = parsed
             inherited = self._fault([value], inherited, self.path)
+            if value.startswith(("cfg(", "cfg_attr(")):
+                conditional = True
             self._lint_attr(value, offset, False, context == "function")
             index = after
         while index < end:
@@ -506,6 +712,12 @@ class SourceAnalyzer:
                     index = self.match[index] + 1
             if index >= end:
                 break
+            if tokens[index].value == "unsafe" and index + 1 < end and tokens[index + 1].value == "extern":
+                last = self._foreign_block(index, attributes, offsets, module, context,
+                                           inherited, private, conditional, visibility)
+                if last is not None:
+                    index = last + 1
+                    continue
             qualifier = index
             while qualifier < end and tokens[qualifier].value in FUNCTION_QUALIFIERS:
                 qualifier += 1
@@ -519,6 +731,8 @@ class SourceAnalyzer:
                 name = tokens[index + 1].value.removeprefix("r#")
                 after = index + 2
                 next_fault = self._fault(attributes, inherited, self.path)
+                if context not in ("module", "inline") and next_fault != "TestSite":
+                    next_fault = "UnsupportedOwner"
                 for attr in attributes:
                     if attr.startswith("path="):
                         if context != "module":
@@ -532,14 +746,22 @@ class SourceAnalyzer:
                             self.findings.append(Finding("UnclassifiedSource", self.path,
                                                          tokens[index].start, "computed module path"))
                         else:
-                            self._reference(literal, "path", module + (name,))
+                            self._reference(literal, "path", module + (name,),
+                                            private and not visibility,
+                                            conditional or any(attr.startswith(("cfg(", "cfg_attr("))
+                                                               for attr in attributes), next_fault)
                 if after < end and tokens[after].value == "{":
                     self.scan_scope(after + 1, self.match[after], module + (name,),
-                                    "inline", next_fault)
+                                    "inline", next_fault, private and not visibility,
+                                    conditional or any(attr.startswith(("cfg(", "cfg_attr("))
+                                                       for attr in attributes))
                     index = self.match[after] + 1
                 elif after < end and tokens[after].value == ";":
                     if not any(attr.startswith("path=") for attr in attributes):
-                        self._reference(name, "mod", module + (name,))
+                        self._reference(name, "mod", module + (name,),
+                                        private and not visibility,
+                                        conditional or any(attr.startswith(("cfg(", "cfg_attr("))
+                                                           for attr in attributes), next_fault)
                     index = after + 1
                 else:
                     index = after
@@ -549,7 +771,8 @@ class SourceAnalyzer:
             if item == "impl" or item == "trait" or item == "extern":
                 body, last = self._body(index + 1, end)
                 for attr, offset in zip(attributes, offsets):
-                    self._lint_attr(attr, offset, False)
+                    self._lint_attr(attr, offset, False,
+                                    item_extern=item == "extern" and body is not None)
                 if body is not None:
                     inner = "trait" if item == "trait" else "extern" if item == "extern" else "impl"
                     name = None
@@ -570,15 +793,21 @@ class SourceAnalyzer:
                             inner = "ambiguous_impl"
                     if item == "extern":
                         self.externs.append((body, last))
+                        if any(attr.startswith("expect(") and "unsafe_code" in attr
+                               for attr in attributes):
+                            self.findings.append(Finding("StaleExpectation", self.path,
+                                                         tokens[index].start,
+                                                         "extern item exception has no unsafe token"))
                     self.scan_scope(body + 1, last, module + ((name,) if name else ()),
-                                    inner, self._fault(attributes, inherited, self.path))
+                                    inner, self._fault(attributes, inherited, self.path),
+                                    private, conditional)
                 index = last + 1
                 continue
             if item == "fn" and index + 1 < end:
                 name = tokens[index + 1].value
                 body, last = self._body(index + 2, end)
                 fault = self._fault(attributes, inherited, self.path)
-                if context in ("trait", "ambiguous_impl", "function"):
+                if context in ("trait", "ambiguous_impl", "function", "anonymous"):
                     fault = "UnsupportedOwner"
                 if context == "extern":
                     fault = "UnsupportedForm"
@@ -591,7 +820,8 @@ class SourceAnalyzer:
                                                      tokens[index].start, error.finding.message))
                     path = "::".join(module + (name,)) if fault is None else None
                     self.functions.append(FunctionScope(body, last, path, reason, fault, visibility))
-                    self.scan_scope(body + 1, last, module, "function", fault)
+                    self.scan_scope(body + 1, last, module, "function", fault,
+                                    private, conditional)
                 for attr, offset in zip(attributes, offsets):
                     self._lint_attr(attr, offset, True)
                 index = last + 1
@@ -615,7 +845,10 @@ class SourceAnalyzer:
                     parts = tokens[opening + 1:closing]
                     if len(parts) == 1 and parts[0].kind == "literal":
                         try:
-                            self._reference(_literal_path(parts[0].value), "include", module)
+                            self._reference(_literal_path(parts[0].value), "include", module,
+                                            private, conditional,
+                                            inherited if context in ("module", "inline") or
+                                            inherited == "TestSite" else "UnsupportedOwner")
                         except ValueError:
                             self.findings.append(Finding("UnclassifiedSource", self.path,
                                                          tokens[index].start, "computed include"))
@@ -629,20 +862,31 @@ class SourceAnalyzer:
             for attr, offset in zip(attributes, offsets):
                 self._lint_attr(attr, offset, False, context == "function")
             if item == "{" and index in self.match:
-                self.scan_scope(index + 1, self.match[index], module, context, inherited)
+                next_context = "anonymous" if context in ("module", "inline") else context
+                self.scan_scope(index + 1, self.match[index], module, next_context, inherited,
+                                private, conditional)
                 index = self.match[index] + 1
             else:
                 index += 1
 
     def candidates(self):
         self.scan_scope(0, len(self.tokens), self.module,
-                        inherited=("TestSite" if self.target_kind == "test" else
-                                   "UnsupportedOwner" if self.target_kind == "bench" else None))
+                        inherited=(self.owner_fault or
+                                   ("TestSite" if self.target_kind == "test" else
+                                    "UnsupportedOwner" if self.target_kind == "bench" else None)))
         candidates = []
         tokens = self.tokens
         for index, token in enumerate(tokens):
             if token.value != "unsafe" or token.kind != "id":
                 continue
+            foreign = self.foreign.get(index)
+            if foreign is not None:
+                candidates.append(Candidate(self.path, token.start, None, None,
+                                            foreign["form"], foreign["safety"],
+                                            foreign["caveat"], foreign["reason"], foreign))
+                continue
+            nested_foreign = any(first < index < info["last"]
+                                 for first, info in self.foreign.items())
             enclosing = [scope for scope in self.functions if scope.first < index < scope.last]
             owner = min(enclosing, key=lambda scope: scope.last - scope.first) if enclosing else None
             macro = any(first < index < last for first, last in self.macros)
@@ -654,6 +898,8 @@ class SourceAnalyzer:
             after = tokens[next_index].value if next_index < len(tokens) else ""
             form = "block" if after == "{" and next_index == index + 1 else "unsupported"
             if macro:
+                form = "unsupported"
+            if nested_foreign:
                 form = "unsupported"
             if after == "fn" and next_index + 1 < len(tokens) and tokens[next_index + 1].value == "(":
                 form = "unsupported"
@@ -712,19 +958,41 @@ def inventory(data: bytes | None):
     rows = []
     findings = []
     fields = {"path", "item", "label", "admission", "expression", "safety"}
+    foreign_fields = {"form", "crate", "path", "module", "abi", "members",
+                      "declaration", "label", "admission", "safety", "reason"}
     seen_rows = set()
     seen_labels = set()
     for number, row in enumerate(table["sites"]):
-        if not isinstance(row, dict) or set(row) != fields or any(
-                not isinstance(row[key], str) or not row[key] for key in fields):
+        if not isinstance(row, dict):
             findings.append(Finding("InventoryShape", "ci/unsafe-sites.toml", None,
-                                    f"row {number} requires six nonempty strings"))
+                                    f"row {number} is not a table"))
+            continue
+        if "form" in row:
+            roster = row.get("members")
+            valid_members = (isinstance(roster, list) and bool(roster) and
+                             all(isinstance(item, dict) and set(item) ==
+                                 {"kind", "name", "link_name"} and
+                                 all(isinstance(value, str) and value for value in item.values()) and
+                                 item["kind"] in ("fn", "static") for item in roster))
+            if valid_members:
+                names = [item["name"] for item in roster]
+                links = [item["link_name"] for item in roster]
+                valid_members = len(set(names)) == len(names) and len(set(links)) == len(links)
+            valid = (set(row) == foreign_fields and row.get("form") == "extern-block" and
+                     all(isinstance(row[key], str) and row[key] for key in foreign_fields - {"members"})
+                     and valid_members)
+        else:
+            valid = set(row) == fields and all(isinstance(row[key], str) and row[key]
+                                                 for key in fields)
+        if not valid:
+            findings.append(Finding("InventoryShape", "ci/unsafe-sites.toml", None,
+                                    f"row {number} has unsupported shape"))
             continue
         if not _normal_path(row["path"]):
             findings.append(Finding("ForeignSite", row["path"], None,
                                     "inventory path is not repository-relative and normalized"))
             continue
-        signature = tuple(row[key] for key in sorted(fields))
+        signature = json.dumps(row, sort_keys=True)
         if signature in seen_rows or row["label"] in seen_labels:
             findings.append(Finding("DuplicateRow", row["path"], None,
                                     "repeated row or Caveat label"))
@@ -1012,25 +1280,29 @@ def _target_paths(member: str, table: dict, frozen: dict[str, bytes]):
                 continue
             default = f"src/{'lib' if kind == 'lib' else 'main'}.rs" if kind in ("lib", "bin") else f"{folder}/{entry.get('name', '')}.rs"
             path = base + entry.get("path", default)
-            explicit.add(path)
-            targets.append((path, "test" if kind == "test" else "bench" if kind == "bench" else "normal"))
+            explicit.add((kind, path))
+            targets.append((path, "test" if kind == "test" else
+                            "bench" if kind == "bench" else "normal", kind == "lib"))
     build = package.get("build", True)
     if isinstance(build, str):
-        targets.append((base + build, "normal"))
-    defaults = (("src/lib.rs", "normal", "lib" not in table),
-                ("src/main.rs", "normal", package.get("autobins", True)),
-                ("build.rs", "normal", build is True))
-    for relative, kind, enabled in defaults:
+        targets.append((base + build, "normal", False))
+    defaults = (("src/lib.rs", "normal", "lib" not in table, "lib", True),
+                ("src/main.rs", "normal", package.get("autobins", True), "bin", False),
+                ("build.rs", "normal", build is True, "build", False))
+    for relative, kind, enabled, target_kind, library in defaults:
         path = base + relative
-        if enabled and path in frozen and path not in explicit:
-            targets.append((path, kind))
-    for folder, kind in (("examples", "normal"), ("tests", "test"), ("benches", "bench")):
+        if enabled and path in frozen and (target_kind, path) not in explicit:
+            targets.append((path, kind, library))
+    for folder, kind, target_kind in (("examples", "normal", "example"),
+                                      ("tests", "test", "test"),
+                                      ("benches", "bench", "bench")):
         if package.get("auto" + folder, True) is False:
             continue
         for path in frozen:
             if (path.startswith(base + folder + "/") and path.endswith(".rs") and
-                    path.count("/") == (base + folder).count("/") + 1 and path not in explicit):
-                targets.append((path, kind))
+                    path.count("/") == (base + folder).count("/") + 1 and
+                    (target_kind, path) not in explicit):
+                targets.append((path, kind, False))
     return targets
 
 
@@ -1039,19 +1311,25 @@ def analyze_sources(root: Path, frozen: dict[str, bytes], members: list[str]):
     candidates: list[Candidate] = []
     functions: list[tuple[str, FunctionScope]] = []
     resolved: dict[str, set[str]] = {}
-    seen: set[tuple[str, tuple[str, ...], str, str]] = set()
-    targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, tuple[str, ...], str, str, str, bool, bool, bool,
+                    str | None]] = set()
+    targets: list[tuple[str, str, str, bool]] = []
     for member in members:
         manifest_path = f"{member}/Cargo.toml" if member else "Cargo.toml"
         table = _read_toml(frozen[manifest_path], "InputUnavailable", manifest_path)
-        targets.extend(_target_paths(member, table, frozen))
-    for target, kind in targets:
+        package = table.get("package", {}).get("name", "")
+        targets.extend((path, kind, package, library)
+                       for path, kind, library in _target_paths(member, table, frozen))
+    for target, kind, _, _ in targets:
         if target not in frozen:
             findings.append(Finding("SourceEscape", target, None,
                                     "declared target is outside scanned closure"))
 
-    def visit(path: str, module: tuple[str, ...], kind: str, origin: str):
-        key = (path, module, kind, origin)
+    def visit(path: str, module: tuple[str, ...], kind: str, origin: str,
+              package: str, library: bool, private: bool = True,
+              conditional: bool = False, owner_fault: str | None = None):
+        key = (path, module, kind, origin, package, library, private,
+               conditional, owner_fault)
         if key in seen:
             return
         seen.add(key)
@@ -1059,17 +1337,20 @@ def analyze_sources(root: Path, frozen: dict[str, bytes], members: list[str]):
             findings.append(Finding("SourceEscape", path, None,
                                     "referenced Rust source is absent"))
             return
-        resolved.setdefault(path, set()).add(origin + ":" + "::".join(module))
+        resolved.setdefault(path, set()).add(
+            f"{origin}:{package}:{library}:{'::'.join(module)}:"
+            f"{private}:{conditional}:{owner_fault}")
         try:
             analyzer = SourceAnalyzer(path, frozen[path], module, kind,
-                                      lambda name: frozen[name])
+                                      lambda name: frozen[name], package, library,
+                                      private, conditional, owner_fault)
             candidates.extend(analyzer.candidates())
             functions.extend((path, scope) for scope in analyzer.functions)
             findings.extend(analyzer.findings)
         except Refusal as error:
             findings.append(error.finding)
             return
-        for value, next_module, reference_kind in analyzer.references:
+        for value, next_module, reference_kind, next_private, next_conditional, next_fault in analyzer.references:
             containing = root / path
             if reference_kind == "mod":
                 directory = containing.parent
@@ -1097,11 +1378,12 @@ def analyze_sources(root: Path, frozen: dict[str, bytes], members: list[str]):
                 findings.append(Finding("SourceEscape", target_path, None,
                                         "source reference leaves scanned closure"))
                 continue
-            visit(target_path, next_module, kind, origin)
+            visit(target_path, next_module, kind, origin, package, library,
+                  next_private, next_conditional, next_fault)
 
-    for target, kind in targets:
+    for target, kind, package, library in targets:
         if target in frozen:
-            visit(target, (), kind, target)
+            visit(target, (), kind, target, package, library)
     for path in sorted(frozen):
         if not path.endswith(".rs") or path in resolved:
             continue
@@ -1117,7 +1399,7 @@ def analyze_sources(root: Path, frozen: dict[str, bytes], members: list[str]):
         except Refusal as error:
             findings.append(error.finding)
     for candidate in candidates:
-        if len(resolved.get(candidate.path, ())) > 1 and candidate.form == "block":
+        if len(resolved.get(candidate.path, ())) > 1 and candidate.form in ("block", "extern-block"):
             findings.append(Finding("UnsupportedOwner", candidate.path, candidate.offset,
                                     "source has ambiguous crate or module identity"))
     owners: dict[tuple[str, str], int] = {}
@@ -1192,6 +1474,7 @@ def join(candidates: list[Candidate], functions: list[tuple[str, FunctionScope]]
          rows: list[dict], labels: dict, resolved: dict[str, set[str]]):
     findings: list[Finding] = []
     ordinary = [candidate for candidate in candidates if candidate.form == "block"]
+    foreign = [candidate for candidate in candidates if candidate.form == "extern-block"]
     valid_rows = []
     for row in rows:
         if row["path"] not in resolved or len(resolved[row["path"]]) != 1:
@@ -1206,6 +1489,8 @@ def join(candidates: list[Candidate], functions: list[tuple[str, FunctionScope]]
         valid_rows.append(row)
     grouped: dict[tuple[str, str], list[dict]] = {}
     for row in valid_rows:
+        if row.get("form") == "extern-block":
+            continue
         grouped.setdefault((row["path"], row["item"]), []).append(row)
     consumed: dict[int, int] = {}
     for candidate in ordinary:
@@ -1245,6 +1530,52 @@ def join(candidates: list[Candidate], functions: list[tuple[str, FunctionScope]]
         if candidate.reason is None:
             findings.append(Finding("ExceptionMismatch", candidate.path, candidate.offset,
                                     "private owner lacks reasoned expectation"))
+    foreign_rows: dict[str, list[dict]] = {}
+    for row in valid_rows:
+        if row.get("form") == "extern-block":
+            foreign_rows.setdefault(row["path"], []).append(row)
+    for candidate in foreign:
+        group = foreign_rows.get(candidate.path, [])
+        if candidate.safety is None or candidate.caveat is None:
+            findings.append(Finding("SafetyMismatch", candidate.path, candidate.offset,
+                                    "missing adjacent SAFETY argument or Caveat"))
+            if not group:
+                findings.append(Finding("ExtraSite", candidate.path, candidate.offset,
+                                        "source foreign block has no row"))
+            continue
+        row = next((entry for entry in group if entry["label"] == candidate.caveat), None)
+        if row is None:
+            if group:
+                findings.append(Finding("SafetyMismatch", candidate.path, candidate.offset,
+                                        "SAFETY Caveat differs from inventory row"))
+            findings.append(Finding("ExtraSite", candidate.path, candidate.offset,
+                                    "source Caveat has no foreign row"))
+            continue
+        identity = id(row)
+        consumed[identity] = consumed.get(identity, 0) + 1
+        if consumed[identity] > 1:
+            findings.append(Finding("DuplicateSite", candidate.path, candidate.offset,
+                                    "row Caveat assigned to multiple source blocks"))
+            continue
+        expected_safety = " ".join(row["safety"].replace("\r\n", "\n")
+                                   .replace("\r", "\n").split("\n"))
+        if candidate.safety != expected_safety:
+            findings.append(Finding("SafetyMismatch", candidate.path, candidate.offset,
+                                    "SAFETY argument differs from row"))
+            continue
+        info = candidate.foreign
+        if (row["crate"] != info["crate"] or row["module"] != info["module"] or
+                row["abi"] != info["abi"] or row["members"] != info["members"]):
+            findings.append(Finding("ChangedSite", candidate.path, candidate.offset,
+                                    "foreign identity or roster differs from row"))
+            continue
+        if candidate.reason is None or candidate.reason != row["reason"]:
+            findings.append(Finding("ExceptionMismatch", candidate.path, candidate.offset,
+                                    "foreign block exception differs from row"))
+            continue
+        if info["declaration"] != row["declaration"]:
+            findings.append(Finding("ChangedSite", candidate.path, candidate.offset,
+                                    "foreign declaration bytes differ from row"))
     for row in valid_rows:
         if id(row) not in consumed:
             findings.append(Finding("MissingSite", row["path"], None,

@@ -1,0 +1,23 @@
+version = 1
+
+[[sites]]
+form = "extern-block"
+crate = "wallet-custody"
+path = "packages/wallet-custody/src/execution.rs"
+module = "execution"
+abi = "C"
+members = [
+  { kind = "fn", name = "sign", link_name = "rustsecp256k1_v0_14_sign" },
+  { kind = "static", name = "nonce_function_rfc6979", link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979" },
+]
+declaration = '''#[expect(unsafe_code, reason = "reviewed foreign declarations")]
+unsafe extern "C" {
+    #[link_name = "rustsecp256k1_v0_14_sign"]
+    fn sign<'a, 'b>(context: *const Context, input: &'a mut Output<'b>) -> i32;
+    #[link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979"]
+    static nonce_function_rfc6979: NonceFn;
+}'''
+label = "cav:fixture:extern"
+admission = "dec:fixture:extern-admission"
+safety = "(´cav:fixture:extern´) The foreign declarations are individually reviewed."
+reason = "reviewed foreign declarations"

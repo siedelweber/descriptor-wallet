@@ -1,0 +1,8 @@
+// SAFETY: (´cav:fixture:extern´) The foreign declarations are individually reviewed.
+#[expect(unsafe_code, reason = "reviewed foreign declarations")]
+unsafe extern "C" {
+    #[link_name = "rustsecp256k1_v0_14_sign"]
+    fn sign<'a, 'b>(context: *const Context, input: &'a mut Output<'b>) -> i32;
+    #[link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979"]
+    static nonce_function_rfc6979: NonceFn;
+}

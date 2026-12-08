@@ -1,0 +1,6 @@
+namespace = "class.linter.labels"
+version = [1, 0, 0]
+labels = [
+  { label = "cav:fixture:extern", kind = "cav", file = "docs/fixture.md" },
+  { label = "dec:fixture:extern-admission", kind = "dec", file = "docs/fixture.md" },
+]

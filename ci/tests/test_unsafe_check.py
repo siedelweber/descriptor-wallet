@@ -23,6 +23,13 @@ CARGO = (BASE / "Cargo.toml.txt").read_bytes()
 INVENTORY = (BASE / "inventory.toml.txt").read_bytes()
 LABELS = (BASE / "local-labels.toml.txt").read_bytes()
 REPORT = (BASE / "check-result.json.txt").read_bytes()
+EXTERN = BASE.parent / "extern"
+EXTERN_SOURCE = (EXTERN / "source.rs.txt").read_bytes()
+EXTERN_CARGO = (EXTERN / "Cargo.toml.txt").read_bytes()
+EXTERN_MEMBER = (EXTERN / "member.toml.txt").read_bytes()
+EXTERN_INVENTORY = (EXTERN / "inventory.toml.txt").read_bytes()
+EXTERN_LABELS = (EXTERN / "local-labels.toml.txt").read_bytes()
+EXTERN_REPORT = (EXTERN / "check-result.json.txt").read_bytes()
 ABSENT = object()
 
 
@@ -194,6 +201,8 @@ class UnsafeCheckCases(unittest.TestCase):
             b"#[allow(unsafe_code)]"))
         self.assert_code("BroadException", extra={".cargo/config.toml":
                          b'[build]\nrustflags = ["--force-warn=unsafe_code"]\n'})
+        self.assert_code("BroadException", source=SOURCE +
+                         b'#[expect(unsafe_code, reason = "crate")]\nextern crate alloc;\n')
 
     def test_lint_inheritance(self):
         """´test:integration:test-lint-inheritance´"""
@@ -320,6 +329,11 @@ class UnsafeCheckCases(unittest.TestCase):
         for source in forms:
             with self.subTest(source=source):
                 self.assert_code("UnsupportedOwner", source=source, inventory=ABSENT)
+        self.assert_code("UnsupportedOwner", source=b'fn outer() { mod inner {\n' +
+                         SOURCE + b'} }\n')
+        self.assert_code("UnsupportedOwner", source=b'fn outer() { include!("inner.rs.txt"); }\n',
+                         extra={"src/inner.rs.txt": SOURCE})
+        self.assert_code("UnsupportedOwner", source=b'const _: () = {\n' + SOURCE + b'};\n')
 
     def test_public_unsafe(self):
         """´test:integration:test-public-unsafe´"""
@@ -341,6 +355,8 @@ class UnsafeCheckCases(unittest.TestCase):
                          inventory=ABSENT)
         self.assert_code("TestSite", source=b"", inventory=ABSENT,
                          extra={"tests/site.rs": SOURCE})
+        self.assert_code("TestSite", source=b'#[cfg(test)] mod tests;\n',
+                         extra={"src/tests.rs": SOURCE})
 
     def test_input_changed(self):
         """´test:integration:test-input-changed´"""
@@ -474,6 +490,423 @@ class UnsafeCheckCases(unittest.TestCase):
                                        b'item = "touch_one"', b'item = "renamed::touch_one"'),
                                    extra={"src/extra.rs.txt": SOURCE})
         self.assertEqual((status, result["sites_seen"]), (0, 1), result)
+
+
+class ExternCheckCases(unittest.TestCase):
+    def extern_case(self, *, declaration=EXTERN_SOURCE, inventory=EXTERN_INVENTORY,
+                    library=b"mod execution;\n", manifest=EXTERN_MEMBER,
+                    root_manifest=EXTERN_CARGO, labels=EXTERN_LABELS, extra=None,
+                    **options):
+        files = {"packages/wallet-custody/Cargo.toml": manifest,
+                 "packages/wallet-custody/src/lib.rs": library,
+                 "packages/wallet-custody/src/execution.rs": declaration}
+        files.update(extra or {})
+        options.setdefault("report", EXTERN_REPORT)
+        return UnsafeCheckCases.case(self, source=b"", cargo=root_manifest,
+                                     inventory=inventory, labels=labels, extra=files,
+                                     **options)
+
+    def extern_code(self, code, **changes):
+        result, status = self.extern_case(**changes)
+        self.assertEqual(status, 1, result)
+        self.assertIn(code, [finding["code"] for finding in result["findings"]], result)
+
+    def test_extern_positive(self):
+        """´test:integration:test-extern-positive´"""
+        result, status = self.extern_case()
+        self.assertEqual(status, 0, result)
+        self.assertEqual((result["sites_seen"], result["rows_seen"]), (1, 1))
+
+    def test_extern_unsupported_forms(self):
+        """´test:integration:test-extern-unsupported-forms´"""
+        changes = [
+            (b'extern "C"', b'extern "system"'),
+            (b'extern "C"', b'extern'),
+            (b'extern "C"', b'extern "\\x43"'),
+            (b'extern "C"', b'extern r"C"'),
+            (b'static nonce_function_rfc6979', b'static mut nonce_function_rfc6979'),
+            (b'fn sign', b'safe fn sign'),
+            (b'static nonce_function_rfc6979', b'safe static nonce_function_rfc6979'),
+            (b'fn sign', b'unsafe fn sign'),
+            (b'static nonce_function_rfc6979', b'unsafe static nonce_function_rfc6979'),
+            (b"fn sign<'a, 'b>", b"fn sign<'a, T>"),
+            (b"fn sign<'a, 'b>", b"fn sign<'a, const N: usize>"),
+            (b"fn sign<'a, 'b>", b"fn sign<>"),
+            (b') -> i32;', b') -> i32 where Context: Sized;'),
+            (b') -> i32;', b') -> i32 { 0 }'),
+            (b') -> i32;', b', ...) -> i32;'),
+            (b'    static nonce_function_rfc6979: NonceFn;',
+             b'    type nonce_function_rfc6979 = NonceFn;'),
+            (b'#[link_name = "rustsecp256k1_v0_14_sign"]', b'#[link_name = concat!("a", "b")]'),
+            (b'#[link_name = "rustsecp256k1_v0_14_sign"]', b''),
+            (b'#[link_name = "rustsecp256k1_v0_14_sign"]',
+             b'#[link_name = "rustsecp256k1_v0_14_sign"]\n'
+             b'    #[link_name = "second_symbol"]'),
+            (b'    fn sign<', b'    fn nonce_function_rfc6979<'),
+            (b'"rustsecp256k1_v0_14_sign"',
+             b'"rustsecp256k1_v0_14_nonce_function_rfc6979"'),
+            (b'unsafe extern "C" {', b'unsafe extern "C" {\n    #![doc = "inner"]'),
+            (b'unsafe extern "C" {', b'unsafe extern "C" {\n    #[doc = "outer"]'),
+            (b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+             b'#[expect(unused)]'),
+            (b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+             b'#[allow(unused)]'),
+        ]
+        for old, new in changes:
+            with self.subTest(old=old, new=new):
+                self.extern_code("UnsupportedForm", declaration=EXTERN_SOURCE.replace(old, new, 1))
+        self.extern_code("UnsupportedForm", declaration=EXTERN_SOURCE.replace(
+            EXTERN_SOURCE[EXTERN_SOURCE.index(b'    #[link_name'):EXTERN_SOURCE.index(b'\n}')], b''))
+        self.extern_code("UnsupportedForm", declaration=EXTERN_SOURCE.replace(
+            EXTERN_SOURCE[EXTERN_SOURCE.index(b'unsafe extern "C" {'):], b'unsafe extern "C";\n'))
+        self.extern_code("UnsupportedForm", declaration=EXTERN_SOURCE.replace(
+            b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+            b'#[unsafe(no_mangle)]\n#[expect(unsafe_code, reason = "reviewed foreign declarations")]'))
+        self.extern_code("UnsupportedForm", declaration=b'/// Foreign declarations.\n' +
+                         EXTERN_SOURCE)
+        old = b')]\nunsafe extern'
+        new = b')]\n/// Foreign declarations.\nunsafe extern'
+        self.extern_code("UnsupportedForm", declaration=EXTERN_SOURCE.replace(old, new),
+                         inventory=EXTERN_INVENTORY.replace(old, new))
+        old = b'unsafe extern "C" {\n'
+        new = b'unsafe extern "C" {\n    //! Foreign declarations.\n'
+        self.extern_code("UnsupportedForm", declaration=EXTERN_SOURCE.replace(old, new),
+                         inventory=EXTERN_INVENTORY.replace(old, new))
+
+    def test_extern_owner_and_conditional(self):
+        """´test:integration:test-extern-owner-and-conditional´"""
+        self.extern_code("UnsupportedOwner", manifest=EXTERN_MEMBER.replace(
+            b'wallet-custody', b'other-package'))
+        self.extern_code("UnsupportedOwner", library=b'pub mod execution;\n')
+        nested = b'mod inner {\n' + EXTERN_SOURCE + b'\n}\n'
+        row = EXTERN_INVENTORY.replace(b'module = "execution"',
+                                       b'module = "execution::inner"')
+        result, status = self.extern_case(declaration=nested, inventory=row)
+        self.assertEqual(status, 0, result)
+        self.extern_code("UnsupportedOwner", declaration=b'pub mod inner {\n' +
+                         EXTERN_SOURCE + b'\n}\n', inventory=row)
+        self.extern_code("UnsupportedOwner", declaration=EXTERN_SOURCE.replace(
+            b'unsafe extern', b'pub unsafe extern'))
+        self.extern_code("UnsupportedOwner", declaration=EXTERN_SOURCE.replace(
+            b'fn sign', b'pub fn sign'))
+        self.extern_code("UnsupportedOwner", declaration=EXTERN_SOURCE.replace(
+            b'#[link_name = "rustsecp256k1_v0_14_sign"]', b'#[cfg(feature = "x")]'))
+        self.extern_code("UnsupportedOwner", library=b'mod execution {\n    pub mod inner;\n}\n',
+                         extra={"packages/wallet-custody/src/inner.rs": EXTERN_SOURCE})
+        for attr in (b'#[cfg(false)]\n', b'#[cfg(feature = "x")]\n',
+                     b'#[cfg(all())]\n', b'#[cfg_attr(test, doc = "x")]\n'):
+            with self.subTest(attr=attr):
+                self.extern_code("UnsupportedOwner", declaration=attr + EXTERN_SOURCE)
+                self.extern_code("UnsupportedOwner", library=attr + b'mod execution;\n')
+        self.extern_code("TestSite", library=b'#[cfg(test)] mod execution;\n')
+        self.extern_code("TestSite", library=b'#[test] mod execution;\n')
+        self.extern_code("TestSite", declaration=b'#[test] fn case() {\n' + EXTERN_SOURCE + b'\n}')
+        self.extern_code("TestSite", manifest=EXTERN_MEMBER +
+                         b'\n[[test]]\nname = "foreign"\npath = "src/execution.rs"\n',
+                         library=b'')
+        self.extern_code("UnsupportedOwner", declaration=b'const _: () = {\n' +
+                         EXTERN_SOURCE + b'};\n')
+        inner_row = EXTERN_INVENTORY.replace(b'module = "execution"',
+                                             b'module = "execution::inner"')
+        for attr in (b'#[cfg(false)]\n', b'#[cfg(feature = "x")]\n',
+                     b'#[cfg(all())]\n', b'#[cfg_attr(test, doc = "x")]\n'):
+            with self.subTest(inner_attr=attr):
+                inner = b'#!' + attr[1:]
+                self.extern_code("UnsupportedOwner", declaration=inner + EXTERN_SOURCE)
+                self.extern_code("UnsupportedOwner", declaration=b'mod inner {\n' +
+                                 inner + EXTERN_SOURCE + b'}\n', inventory=inner_row)
+
+    def test_extern_inventory_and_correspondence(self):
+        """´test:integration:test-extern-inventory-and-correspondence´"""
+        for old, new in (
+            (b'form = "extern-block"', b'form = "block"'),
+            (b'crate = "wallet-custody"\n', b''),
+            (b'\nreason = "reviewed foreign declarations"', b'\nreason = ""'),
+            (b'abi = "C"', b'abi = 7'),
+            (b'abi = "C"', b'abi = "C"\nextra = "x"'),
+            (b'kind = "fn"', b'kind = "other"'),
+            (b'kind = "fn", ', b''),
+            (b'name = "sign"', b'name = "nonce_function_rfc6979"'),
+            (b'link_name = "rustsecp256k1_v0_14_sign"',
+             b'link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979"'),
+            (b'members = [\n', b'members = []\n# '),
+        ):
+            with self.subTest(old=old, new=new):
+                self.extern_code("InventoryShape", inventory=EXTERN_INVENTORY.replace(old, new, 1))
+        self.extern_code("ForeignSite", inventory=EXTERN_INVENTORY.replace(
+            b'path = "packages/wallet-custody/src/execution.rs"', b'path = "../outside.rs"'))
+        self.extern_code("ExtraSite", inventory=ABSENT)
+        self.extern_code("MissingSite", declaration=b'')
+        for old, new in (
+            (b'crate = "wallet-custody"', b'crate = "other-package"'),
+            (b'module = "execution"', b'module = "other"'),
+            (b'abi = "C"', b'abi = "system"'),
+            (b'kind = "fn"', b'kind = "static"'),
+            (b'name = "sign"', b'name = "sign_other"'),
+            (b'link_name = "rustsecp256k1_v0_14_sign"', b'link_name = "another_symbol"'),
+            (b'  { kind = "fn", name = "sign", link_name = "rustsecp256k1_v0_14_sign" },\n'
+             b'  { kind = "static", name = "nonce_function_rfc6979", link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979" },',
+             b'  { kind = "static", name = "nonce_function_rfc6979", link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979" },\n'
+             b'  { kind = "fn", name = "sign", link_name = "rustsecp256k1_v0_14_sign" },'),
+        ):
+            with self.subTest(old=old, new=new):
+                self.extern_code("ChangedSite", inventory=EXTERN_INVENTORY.replace(old, new, 1))
+        for old, new in (
+            (b'*const Context', b'*mut Context'),
+            (b'-> i32', b'-> u32'),
+            (b"'a, 'b", b"'a, 'c"),
+            (b'unsafe extern "C" {', b'unsafe  extern "C" {'),
+            (b'fn sign', b'fn /* comment */ sign'),
+            (b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+             b'#[expect(unsafe_code,  reason = "reviewed foreign declarations")]'),
+        ):
+            with self.subTest(old=old, new=new):
+                self.extern_code("ChangedSite", declaration=EXTERN_SOURCE.replace(old, new, 1))
+
+    def test_extern_safety_and_exception(self):
+        """´test:integration:test-extern-safety-and-exception´"""
+        for old, new in (
+            (b'// SAFETY:', b'// OTHER:'),
+            (b'cav:fixture:extern', b'cav:fixture:other'),
+            (b'individually reviewed.', b'changed.'),
+        ):
+            with self.subTest(old=old, new=new):
+                self.extern_code("SafetyMismatch", declaration=EXTERN_SOURCE.replace(old, new, 1))
+        self.extern_code("UnsupportedForm", declaration=EXTERN_SOURCE.replace(
+            b'// SAFETY:', b'/// SAFETY:', 1))
+        self.extern_code("SafetyMismatch", declaration=EXTERN_SOURCE.replace(
+            b'#[expect', b'fn intervening() {}\n#[expect', 1))
+        self.extern_code("SafetyMismatch", declaration=EXTERN_SOURCE + b'\n' +
+                         EXTERN_SOURCE[EXTERN_SOURCE.index(b'#[expect'):])
+        for old, new in (
+            (b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]\n', b''),
+            (b'reason = "reviewed foreign declarations"', b'reason = ""'),
+            (b'reason = "reviewed foreign declarations"',
+             b'reason = r"reviewed foreign declarations"'),
+        ):
+            with self.subTest(old=old, new=new):
+                self.extern_code("ExceptionMismatch", declaration=EXTERN_SOURCE.replace(old, new, 1))
+        self.extern_code("ExceptionMismatch", inventory=EXTERN_INVENTORY.replace(
+            b'reason = "reviewed foreign declarations"', b'reason = "other"'))
+        self.extern_code("ExceptionMismatch", declaration=EXTERN_SOURCE.replace(
+            b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+            b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]\n'
+            b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]'))
+        self.extern_code("BroadException", declaration=EXTERN_SOURCE.replace(
+            b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+            b'#[allow(unsafe_code)]'))
+        self.extern_code("UnsupportedLint", declaration=EXTERN_SOURCE.replace(
+            b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+            b'#[cfg_attr(test, expect(unsafe_code, reason = "reviewed foreign declarations"))]'))
+        self.extern_code("StaleExpectation", declaration=EXTERN_SOURCE.replace(
+            b'unsafe extern', b'extern'), inventory=ABSENT)
+
+    def test_extern_duplicate_and_labels(self):
+        """´test:integration:test-extern-duplicate-and-labels´"""
+        self.extern_code("DuplicateRow", inventory=EXTERN_INVENTORY +
+                         EXTERN_INVENTORY[EXTERN_INVENTORY.index(b'[[sites]]'):])
+        self.extern_code("LabelMismatch", labels=EXTERN_LABELS.replace(
+            b'kind = "cav"', b'kind = "fact"'))
+        self.extern_code("LabelMismatch", labels=EXTERN_LABELS.replace(
+            b'kind = "dec"', b'kind = "fact"'))
+        self.extern_code("LabelMismatch", labels=EXTERN_LABELS.replace(
+            b'  { label = "dec:fixture:extern-admission", kind = "dec", file = "docs/fixture.md" },\n',
+            b''))
+        self.extern_code("LabelMismatch", inventory=EXTERN_INVENTORY.replace(
+            b'label = "cav:fixture:extern"', b'label = "cav:foreign:site"'))
+        self.extern_code("SourceSyntax", declaration=EXTERN_SOURCE[:-2])
+        self.extern_code("SourceSyntax", declaration=EXTERN_SOURCE + b'"unterminated')
+        self.extern_code("SourceSyntax", declaration=EXTERN_SOURCE.replace(
+            b"fn sign<'a, 'b>(context:", b"fn sign<'a, 'b>([context:"))
+
+    def test_extern_nested_and_lexical(self):
+        """´test:integration:test-extern-nested-and-lexical´"""
+        for added in (b' unsafe { touch(); }', b' unsafe fn callback() {}',
+                      b' type Callback = unsafe fn();', b' macro_rules! m { () => { unsafe {} } }'):
+            with self.subTest(added=added):
+                result, status = self.extern_case(declaration=EXTERN_SOURCE.replace(
+                    b'    static nonce_function_rfc6979: NonceFn;',
+                    b'    static nonce_function_rfc6979: NonceFn;' + added))
+                self.assertEqual(status, 1, result)
+                self.assertGreaterEqual(result["sites_seen"], 2, result)
+                self.assertIn("UnsupportedForm", [item["code"] for item in result["findings"]])
+        for payload in (b'// unsafe { ; }\n', b'/* nested /* unsafe */ ; } */\n'):
+            with self.subTest(payload=payload):
+                anchor = b'    #[link_name = "rustsecp256k1_v0_14_sign"]'
+                result, status = self.extern_case(
+                    declaration=EXTERN_SOURCE.replace(anchor, payload + anchor),
+                    inventory=EXTERN_INVENTORY.replace(anchor, payload + anchor))
+                self.assertEqual((status, result["sites_seen"], result["findings"]),
+                                 (0, 1, []))
+        self.extern_code("UnsupportedForm", declaration=EXTERN_SOURCE.replace(
+            b'#[link_name = "rustsecp256k1_v0_14_sign"]',
+            b'#[unsafe(link_name = "rustsecp256k1_v0_14_sign")]'))
+
+    def test_extern_mixed_and_duplicates(self):
+        """´test:integration:test-extern-mixed-and-duplicates´"""
+        block_source = SOURCE.replace(b'cav:fixture:site', b'cav:fixture:block').replace(
+            b'fn touch_one', b'fn touch_block')
+        block_row = INVENTORY[INVENTORY.index(b'[[sites]]'):].replace(
+            b'cav:fixture:site', b'cav:fixture:block').replace(b'touch_one', b'touch_block')
+        mixed = EXTERN_INVENTORY + b'\n' + block_row.replace(b'path = "src/lib.rs"',
+            b'path = "packages/wallet-custody/src/lib.rs"')
+        labels = EXTERN_LABELS.replace(b'  { label = "dec:fixture:extern-admission", kind = "dec", file = "docs/fixture.md" },\n]\n',
+            b'  { label = "dec:fixture:extern-admission", kind = "dec", file = "docs/fixture.md" },\n' +
+            b'  { label = "cav:fixture:block", kind = "cav", file = "docs/fixture.md" },\n' +
+            b'  { label = "dec:fixture:admission", kind = "dec", file = "docs/fixture.md" },\n]\n')
+        result, status = self.extern_case(inventory=mixed,
+                                         library=b'mod execution;\n' + block_source,
+                                         labels=labels)
+        self.assertEqual(status, 0, result)
+        self.assertEqual((result["sites_seen"], result["rows_seen"]), (2, 2))
+        self.extern_code("DuplicateRow", inventory=mixed.replace(
+            b'cav:fixture:block', b'cav:fixture:extern'))
+        self.extern_code("DuplicateSite", declaration=EXTERN_SOURCE + b'\n' + EXTERN_SOURCE)
+        ordinary_row = INVENTORY[INVENTORY.index(b'[[sites]]'):].replace(
+            b'path = "src/lib.rs"', b'path = "packages/wallet-custody/src/execution.rs"')
+        self.extern_code("ExtraSite", inventory=b'version = 1\n' + ordinary_row)
+        self.extern_code("MissingSite", inventory=b'version = 1\n' + ordinary_row)
+
+    def test_extern_input_change(self):
+        """´test:integration:test-extern-input-change´"""
+        def mutate(root):
+            path = root / "packages/wallet-custody/src/execution.rs"
+            path.write_bytes(path.read_bytes() + b"\n")
+        result, status = self.extern_case(change=mutate)
+        self.assertEqual(status, 2, result)
+        self.assertIn("InputChanged", [item["code"] for item in result["findings"]])
+
+    def test_extern_member_roster_changes(self):
+        """´test:integration:test-extern-member-roster-changes´"""
+        function = (b'    #[link_name = "rustsecp256k1_v0_14_sign"]\n'
+                    b"    fn sign<'a, 'b>(context: *const Context, input: &'a mut Output<'b>) -> i32;\n")
+        static = (b'    #[link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979"]\n'
+                  b'    static nonce_function_rfc6979: NonceFn;\n')
+        for change in (EXTERN_SOURCE.replace(function + static, static + function),
+                       EXTERN_SOURCE.replace(function, b''),
+                       EXTERN_SOURCE.replace(static, b''),
+                       EXTERN_SOURCE.replace(b'fn sign', b'fn other'),
+                       EXTERN_SOURCE.replace(b'static nonce_function_rfc6979',
+                                             b'fn nonce_function_rfc6979() -> NonceFn'),
+                       EXTERN_SOURCE.replace(b'"rustsecp256k1_v0_14_sign"', b'"other_symbol"')):
+            with self.subTest(change=change):
+                self.extern_code("ChangedSite", declaration=change)
+        added = EXTERN_SOURCE.replace(b'    static nonce_function_rfc6979: NonceFn;\n',
+            b'    static nonce_function_rfc6979: NonceFn;\n'
+            b'    #[link_name = "another_symbol"]\n    fn other();\n')
+        self.extern_code("ChangedSite", declaration=added)
+
+    def test_extern_placement_and_lints(self):
+        """´test:integration:test-extern-placement-and-lints´"""
+        self.extern_code("UnsupportedOwner", library=b'fn inside() { mod execution; }\n')
+        self.extern_code("UnsupportedOwner", library=b'#[path = "execution.rs"] mod other;\n')
+        self.extern_code("UnsupportedOwner", library=b'mod execution;\n',
+                         extra={"packages/wallet-custody/src/main.rs":
+                                b'#[path = "execution.rs"] mod execution;\n'})
+        self.extern_code("UnsupportedOwner", manifest=EXTERN_MEMBER +
+                         b'\n[[bin]]\nname = "same-source"\npath = "src/lib.rs"\n')
+        self.extern_code("TestSite", declaration=b'#[cfg(test)]\n' + EXTERN_SOURCE)
+        self.extern_code("UnsupportedOwner", declaration=b'#[cfg_attr(test, doc = "x")]\n' + EXTERN_SOURCE)
+        self.extern_code("UnsupportedOwner", declaration=EXTERN_SOURCE.replace(
+            b'#[link_name = "rustsecp256k1_v0_14_sign"]',
+            b'#[cfg(all())]\n    #[link_name = "rustsecp256k1_v0_14_sign"]'))
+        for attr in (b'#[cfg(false)]', b'#[cfg(feature = "x")]',
+                     b'#[cfg(all())]', b'#[cfg_attr(test, doc = "x")]'):
+            with self.subTest(member_attr=attr):
+                self.extern_code("UnsupportedOwner", declaration=EXTERN_SOURCE.replace(
+                    b'#[link_name = "rustsecp256k1_v0_14_sign"]',
+                    attr + b'\n    #[link_name = "rustsecp256k1_v0_14_sign"]'))
+        self.extern_code("UnsupportedLint", declaration=EXTERN_SOURCE.replace(
+            b'#[link_name = "rustsecp256k1_v0_14_sign"]',
+            b'#[cfg_attr(test, expect(unsafe_code, reason = "x"))]\n'
+            b'    #[link_name = "rustsecp256k1_v0_14_sign"]'))
+        self.extern_code("UnsupportedLint", declaration=EXTERN_SOURCE.replace(
+            b'context: *const Context',
+            b'#[cfg_attr(test, expect(unsafe_code, reason = "x"))] context: *const Context'))
+        self.extern_code("BroadException", library=b'#[expect(unsafe_code, reason = "x")]\nmod execution;\n')
+        self.extern_code("BroadException", declaration=EXTERN_SOURCE.replace(
+            b'#[link_name = "rustsecp256k1_v0_14_sign"]',
+            b'#[expect(unsafe_code, reason = "x")]\n'
+            b'    #[link_name = "rustsecp256k1_v0_14_sign"]'))
+        self.extern_code("BroadException", declaration=EXTERN_SOURCE.replace(
+            b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+            b'#[warn(unsafe_code)]'))
+        self.extern_code("LintInheritance", manifest=EXTERN_MEMBER.replace(
+            b'[lints]\nworkspace = true', b''))
+
+    def test_extern_row_order_and_source_literals(self):
+        """´test:integration:test-extern-row-order-and-source-literals´"""
+        result, status = self.extern_case()
+        self.assertEqual(status, 0, result)
+        repeated, repeated_status = self.extern_case()
+        self.assertEqual((repeated, repeated_status), (result, status))
+        for text in (b'// unsafe { ; }\n', b'/* nested /* unsafe */ ; } */\n'):
+            with self.subTest(text=text):
+                source = EXTERN_SOURCE.replace(
+                    b'    #[link_name = "rustsecp256k1_v0_14_sign"]',
+                    text + b'    #[link_name = "rustsecp256k1_v0_14_sign"]')
+                self.extern_code("ChangedSite", declaration=source)
+                parsed, _ = self.extern_case(declaration=source)
+                self.assertEqual(parsed["sites_seen"], 1, parsed)
+        self.extern_code("ExceptionMismatch", declaration=EXTERN_SOURCE.replace(
+            b'#[expect(unsafe_code, reason = "reviewed foreign declarations")]',
+            b'#[expect(unsafe_code, reason = "reviewed unsafe; { declaration }")]'))
+
+    def test_extern_seven_ordinary_rows(self):
+        """´test:integration:test-extern-seven-ordinary-rows´"""
+        ordinary = []
+        rows = []
+        labels = []
+        template = INVENTORY[INVENTORY.index(b"[[sites]]"):]
+        for number in range(7):
+            name = f"touch_{number}".encode()
+            caveat = f"cav:fixture:block-{number}".encode()
+            ordinary.append(SOURCE.replace(b"touch_one", name).replace(
+                b"cav:fixture:site", caveat))
+            rows.append(template.replace(b"touch_one", name).replace(
+                b"cav:fixture:site", caveat).replace(
+                b'src/lib.rs', b'packages/wallet-custody/src/lib.rs'))
+            labels.append(b'  { label = "' + caveat +
+                          b'", kind = "cav", file = "docs/fixture.md" },\n')
+        head = EXTERN_LABELS[:EXTERN_LABELS.rfind(b"]\n")]
+        export = (head + b''.join(labels) +
+                  b'  { label = "dec:fixture:admission", kind = "dec", file = "docs/fixture.md" },\n]\n')
+        for order in (rows + [EXTERN_INVENTORY[EXTERN_INVENTORY.index(b"[[sites]]"):]],
+                      [EXTERN_INVENTORY[EXTERN_INVENTORY.index(b"[[sites]]"):]] + rows):
+            with self.subTest(first=order[0][:24]):
+                inventory = b"version = 1\n\n" + b"\n".join(order)
+                result, status = self.extern_case(inventory=inventory, labels=export,
+                    library=b"mod execution;\n" + b"\n".join(ordinary))
+                self.assertEqual(status, 0, result)
+                self.assertEqual((result["sites_seen"], result["rows_seen"]), (8, 8))
+
+    def test_extern_two_distinct_caveats(self):
+        """´test:integration:test-extern-two-distinct-caveats´"""
+        second = EXTERN_SOURCE.replace(b"cav:fixture:extern", b"cav:fixture:extern-two")
+        second = second.replace(b"sign", b"other").replace(
+            b"nonce_function_rfc6979", b"other_nonce")
+        row = EXTERN_INVENTORY[EXTERN_INVENTORY.index(b"[[sites]]"):].replace(
+            b"cav:fixture:extern", b"cav:fixture:extern-two")
+        row = row.replace(b"sign", b"other").replace(
+            b"nonce_function_rfc6979", b"other_nonce")
+        labels = (EXTERN_LABELS[:EXTERN_LABELS.rfind(b"]\n")] +
+                  b'  { label = "cav:fixture:extern-two", kind = "cav", file = "docs/fixture.md" },\n]\n')
+        result, status = self.extern_case(declaration=EXTERN_SOURCE + b"\n" + second,
+            inventory=EXTERN_INVENTORY + b"\n" + row, labels=labels)
+        self.assertEqual(status, 0, result)
+        self.assertEqual((result["sites_seen"], result["rows_seen"]), (2, 2))
+
+    def test_extern_changed_frozen_inputs(self):
+        """´test:integration:test-extern-changed-frozen-inputs´"""
+        for path in ("ci/unsafe-sites.toml", "docs/fixture.md"):
+            with self.subTest(path=path):
+                def mutate(root):
+                    file = root / path
+                    file.write_bytes(file.read_bytes() + b"changed\n")
+                result, status = self.extern_case(change=mutate,
+                                                  extra={"docs/fixture.md": b"before\n"})
+                self.assertEqual(status, 2, result)
+                self.assertIn("InputChanged", [item["code"] for item in result["findings"]])
 
 
 if __name__ == "__main__":

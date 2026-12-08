@@ -1,0 +1,7 @@
+[workspace]
+members = ["packages/wallet-custody"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "deny"
