@@ -189,17 +189,16 @@ impl Protection {
     /// (´dec:wdguide:memory-key-map-caller-admission´)
     /// (´dec:wdguide:memory-key-advice-caller-admission´)
     /// (´dec:wdguide:memory-key-lock-caller-admission´)
-    pub(crate) fn acquire_wallet(&self) -> Result<Home, WalletFailure> {
+    pub(crate) fn acquire_wallet(&self, role: WalletRole<'_>) -> Result<Home, WalletFailure> {
         if !self.process.is_current() {
             return Err(WalletFailure::new(Error::Process, None));
         }
         verify_process().map_err(|cause| WalletFailure::new(cause, None))?;
-        let size = 32_usize;
-        let len = size
-            .checked_add(self.page - 1)
-            .ok_or_else(|| WalletFailure::new(Error::Size, None))?
-            / self.page
-            * self.page;
+        let len = match role {
+            WalletRole::Scalar => crate::wallet_key::page_charge(32, self.page),
+            WalletRole::Workspace(layout) => layout.charge(self.page),
+        }
+        .map_err(|cause| WalletFailure::new(cause, None))?;
         if len > self.budget || len > isize::MAX as usize {
             return Err(WalletFailure::new(Error::Budget, None));
         }
@@ -427,6 +426,10 @@ impl std::fmt::Debug for Home {
 }
 
 impl Home {
+    pub(crate) fn workspace_mut(&mut self) -> Result<&mut [u8], Error> {
+        self.checked_bytes()
+    }
+
     pub(crate) fn scalar_mut(&mut self) -> Result<&mut [u8], Error> {
         self.checked_bytes()?.get_mut(..32).ok_or(Error::Size)
     }
@@ -592,6 +595,11 @@ impl Home {
 pub(crate) struct WalletFailure {
     pub(crate) cause: Error,
     pub(crate) home: Option<Home>,
+}
+
+pub(crate) enum WalletRole<'a> {
+    Scalar,
+    Workspace(&'a crate::wallet_key::NativeLayout),
 }
 
 impl WalletFailure {

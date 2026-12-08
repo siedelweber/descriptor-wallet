@@ -57,22 +57,540 @@
 //! use wallet_secret_memory::wallet_key::FullScalar;
 //! fn overlap(value: &mut FullScalar) { let one = value.outbound(); let two = value.outbound(); drop((one, two)); }
 //! ```
+//!
+//! The workspace and operand constructors are private. (´verif:wdguide:memory-key-surface´)
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::NativeLayout;
+//! fn forge() -> NativeLayout { NativeLayout { accounting: todo!(), non_thread_safe: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::WalletWorkspace;
+//! fn forge() -> WalletWorkspace { WalletWorkspace { home: todo!(), accounting: todo!(), non_thread_safe: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::PreparedWorkspace;
+//! fn forge<'a>() -> PreparedWorkspace<'a> { PreparedWorkspace { context: todo!(), seed: todo!(), auxiliary: todo!(), keypair: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::ContextAllocation;
+//! fn forge<'a>() -> ContextAllocation<'a> { ContextAllocation { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::ContextSeedIn;
+//! fn forge<'a>() -> ContextSeedIn<'a> { ContextSeedIn { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::SigningAuxIn;
+//! fn forge<'a>() -> SigningAuxIn<'a> { SigningAuxIn { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::EcdsaAdditionalIn;
+//! fn forge<'a>() -> EcdsaAdditionalIn<'a> { EcdsaAdditionalIn { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::Bip340AuxIn;
+//! fn forge<'a>() -> Bip340AuxIn<'a> { Bip340AuxIn { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::KeypairSlot;
+//! fn forge<'a>() -> KeypairSlot<'a> { KeypairSlot { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::KeypairOut;
+//! fn forge<'a>() -> KeypairOut<'a> { KeypairOut { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::KeypairIn;
+//! fn forge<'a>() -> KeypairIn<'a> { KeypairIn { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::NativeContext;
+//! fn forge<'a>() -> NativeContext<'a> { NativeContext { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::ContextIn;
+//! fn forge<'a>() -> ContextIn<'a> { ContextIn { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::ContextInOut;
+//! fn forge<'a>() -> ContextInOut<'a> { ContextInOut { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0599
+//! use wallet_secret_memory::wallet_key::NativeLayout;
+//! fn reveal(layout: &NativeLayout) { let _ = layout.context_extent(); }
+//! ```
+//! ```compile_fail,E0616
+//! use wallet_secret_memory::wallet_key::NativeLayout;
+//! fn reveal(layout: &NativeLayout) { let _ = &layout.accounting; }
+//! ```
+//! ```compile_fail,E0499
+//! use wallet_secret_memory::wallet_key::{ContextAllocation, NativeContext, WalletWorkspace};
+//! fn overlap(workspace: &mut WalletWorkspace, create: impl for<'b> FnOnce(ContextAllocation<'b>) -> NativeContext<'b>) {
+//!     let (allocation, _, _, _) = workspace.prepare().unwrap().into_parts();
+//!     let mut handle = create(allocation);
+//!     let _again = workspace.prepare();
+//!     let _ = handle.input();
+//! }
+//! ```
 
 use crate::Error;
-use crate::home::{Home, Protection, WalletFailure};
-use std::ffi::{c_int, c_uchar};
+use crate::home::{Home, Protection, WalletFailure, WalletRole};
+use std::ffi::{c_int, c_uchar, c_void};
 use std::marker::PhantomData;
+use std::mem::{MaybeUninit, align_of, size_of};
+use std::ptr::NonNull;
 use std::rc::Rc;
+use zeroize::Zeroize;
 
 // Element shapes are declarations only; their fields never allocate native storage.
 // (´conv:wdguide:memory-key-types´)
 #[repr(C)]
-#[expect(dead_code, reason = "native context operation is held")]
 struct Context(c_int);
 
 #[repr(C)]
-#[expect(dead_code, reason = "native keypair operation is held")]
 struct Keypair([c_uchar; 96]);
+
+// Only these private declarations and the unit ceiling describe this realization.
+// (´dec:wdguide:memory-key-ceiling-admission´)
+#[repr(align(16))]
+#[expect(dead_code, reason = "native alignment element is a layout declaration")]
+struct NativeAlignedUnit(MaybeUninit<[u8; 16]>);
+
+#[repr(C)]
+struct NativeContextSeed([c_uchar; 32]);
+
+#[repr(C)]
+struct NativeSigningAux([c_uchar; 32]);
+
+trait Realization {
+    type Unit;
+    type Keypair;
+    type Seed;
+    type Aux;
+    const CEILING_UNITS: usize;
+}
+
+struct NativeRealization;
+
+impl Realization for NativeRealization {
+    type Unit = NativeAlignedUnit;
+    type Keypair = Keypair;
+    type Seed = NativeContextSeed;
+    type Aux = NativeSigningAux;
+    const CEILING_UNITS: usize = 14;
+}
+
+#[derive(Clone, Copy)]
+struct Accounting {
+    context_extent: usize,
+    keypair_offset: usize,
+    keypair_size: usize,
+    seed_offset: usize,
+    seed_size: usize,
+    auxiliary_offset: usize,
+    auxiliary_size: usize,
+    total: usize,
+    alignments: [usize; 4],
+}
+
+impl Accounting {
+    // The same checked unit and region arithmetic applies to every realization.
+    // (´dec:wdguide:memory-key-ceiling-admission´)
+    fn for_realization<R: Realization>(bytes: usize) -> Result<Self, Error> {
+        let unit = size_of::<R::Unit>();
+        let alignment = align_of::<R::Unit>();
+        if bytes == 0 || unit == 0 || unit != alignment {
+            return Err(Error::Size);
+        }
+        let count = bytes.checked_add(unit - 1).ok_or(Error::Size)? / unit;
+        if count == 0 || count > R::CEILING_UNITS {
+            return Err(Error::Size);
+        }
+        let context_extent = count.checked_mul(unit).ok_or(Error::Size)?;
+        let keypair_size = size_of::<R::Keypair>();
+        let seed_size = size_of::<R::Seed>();
+        let auxiliary_size = size_of::<R::Aux>();
+        if keypair_size == 0 || seed_size == 0 || auxiliary_size == 0 {
+            return Err(Error::Size);
+        }
+        let keypair_alignment = align_of::<R::Keypair>();
+        let seed_alignment = align_of::<R::Seed>();
+        let auxiliary_alignment = align_of::<R::Aux>();
+        let keypair_offset = Self::round(context_extent, keypair_alignment)?;
+        let keypair_end = keypair_offset
+            .checked_add(keypair_size)
+            .ok_or(Error::Size)?;
+        let seed_offset = Self::round(keypair_end, seed_alignment)?;
+        let seed_end = seed_offset.checked_add(seed_size).ok_or(Error::Size)?;
+        let auxiliary_offset = Self::round(seed_end, auxiliary_alignment)?;
+        let total = auxiliary_offset
+            .checked_add(auxiliary_size)
+            .ok_or(Error::Size)?;
+        if total > isize::MAX as usize {
+            return Err(Error::Size);
+        }
+        Ok(Self {
+            context_extent,
+            keypair_offset,
+            keypair_size,
+            seed_offset,
+            seed_size,
+            auxiliary_offset,
+            auxiliary_size,
+            total,
+            alignments: [
+                alignment,
+                keypair_alignment,
+                seed_alignment,
+                auxiliary_alignment,
+            ],
+        })
+    }
+
+    fn round(value: usize, alignment: usize) -> Result<usize, Error> {
+        if alignment == 0 {
+            return Err(Error::Size);
+        }
+        let remainder = value % alignment;
+        value
+            .checked_add(if remainder == 0 {
+                0
+            } else {
+                alignment - remainder
+            })
+            .ok_or(Error::Size)
+    }
+
+    fn page_charge(self, page: usize) -> Result<usize, Error> {
+        page_charge(self.total, page)
+    }
+
+    fn aligned(self, base: usize) -> bool {
+        [
+            0,
+            self.keypair_offset,
+            self.seed_offset,
+            self.auxiliary_offset,
+        ]
+        .into_iter()
+        .zip(self.alignments)
+        .all(|(offset, alignment)| {
+            base.checked_add(offset)
+                .is_some_and(|address| address % alignment == 0)
+        })
+    }
+}
+
+pub(crate) fn page_charge(extent: usize, page: usize) -> Result<usize, Error> {
+    if extent == 0 || page == 0 {
+        return Err(Error::Size);
+    }
+    extent
+        .checked_add(page - 1)
+        .and_then(|n| n.checked_div(page))
+        .and_then(|n| n.checked_mul(page))
+        .ok_or(Error::Size)
+}
+
+/// A checked construction layout with no public geometry projection.
+/// (´sig:wdguide:memory-key-workspace´)
+pub struct NativeLayout {
+    accounting: Accounting,
+    non_thread_safe: PhantomData<Rc<()>>,
+}
+
+impl NativeLayout {
+    /// Accept only a positive query that fits the admitted unit ceiling.
+    /// # Errors
+    /// Returns Size for a definition or arithmetic disagreement.
+    pub fn from_preallocated_size(bytes: usize) -> Result<Self, Error> {
+        Ok(Self {
+            accounting: Accounting::for_realization::<NativeRealization>(bytes)?,
+            non_thread_safe: PhantomData,
+        })
+    }
+
+    pub(crate) fn charge(&self, page: usize) -> Result<usize, Error> {
+        self.accounting.page_charge(page)
+    }
+}
+
+/// One private protected workspace for the fixed native roles.
+/// (´sig:wdguide:memory-key-workspace´)
+pub struct WalletWorkspace {
+    home: Home,
+    accounting: Accounting,
+    non_thread_safe: PhantomData<Rc<()>>,
+}
+
+impl WalletWorkspace {
+    /// Acquire the checked extent through the one owned mapping path.
+    /// # Errors
+    /// Returns an owned failure on reservation, mapping or protection refusal.
+    pub fn acquire(
+        protection: &KeyProtection,
+        layout: &NativeLayout,
+    ) -> Result<Self, AcquisitionFailure> {
+        let mut home = protection
+            .home
+            .acquire_wallet(WalletRole::Workspace(layout))
+            .map_err(AcquisitionFailure)?;
+        let valid = match home.workspace_mut() {
+            Ok(bytes) => {
+                bytes.len() >= layout.accounting.total
+                    && layout.accounting.aligned(bytes.as_ptr() as usize)
+            }
+            Err(cause) => {
+                return Err(AcquisitionFailure(WalletFailure::new(cause, Some(home))));
+            }
+        };
+        if !valid {
+            return Err(AcquisitionFailure(WalletFailure::new(
+                Error::Size,
+                Some(home),
+            )));
+        }
+        Ok(Self {
+            home,
+            accounting: layout.accounting,
+            non_thread_safe: PhantomData,
+        })
+    }
+
+    /// Erase reusable regions and fill fresh seed and auxiliary inputs.
+    /// # Errors
+    /// Refuses ownership, geometry or entropy failure without lending parts.
+    pub fn prepare(&mut self) -> Result<PreparedWorkspace<'_>, Error> {
+        self.prepare_with(
+            |bytes| getrandom::fill(bytes).map_err(|_| Error::Entropy),
+            |bytes| getrandom::fill(bytes).map_err(|_| Error::Entropy),
+        )
+    }
+
+    fn prepare_with(
+        &mut self,
+        seed_fill: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+        auxiliary_fill: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<PreparedWorkspace<'_>, Error> {
+        let layout = self.accounting;
+        let bytes = self.home.workspace_mut()?;
+        if !layout.aligned(bytes.as_ptr() as usize) {
+            return Err(Error::Size);
+        }
+        let region = bytes.get_mut(..layout.total).ok_or(Error::Size)?;
+        region.zeroize();
+        let (context, rest) = region.split_at_mut(layout.context_extent);
+        let keypair_gap = layout
+            .keypair_offset
+            .checked_sub(layout.context_extent)
+            .ok_or(Error::Size)?;
+        let (_, rest) = rest.split_at_mut(keypair_gap);
+        let (keypair, rest) = rest.split_at_mut(layout.keypair_size);
+        let keypair_end = layout
+            .keypair_offset
+            .checked_add(layout.keypair_size)
+            .ok_or(Error::Size)?;
+        let seed_gap = layout
+            .seed_offset
+            .checked_sub(keypair_end)
+            .ok_or(Error::Size)?;
+        let (_, rest) = rest.split_at_mut(seed_gap);
+        let (seed, rest) = rest.split_at_mut(layout.seed_size);
+        let seed_end = layout
+            .seed_offset
+            .checked_add(layout.seed_size)
+            .ok_or(Error::Size)?;
+        let auxiliary_gap = layout
+            .auxiliary_offset
+            .checked_sub(seed_end)
+            .ok_or(Error::Size)?;
+        let (_, rest) = rest.split_at_mut(auxiliary_gap);
+        let (auxiliary, _) = rest.split_at_mut(layout.auxiliary_size);
+        seed_fill(seed)?;
+        auxiliary_fill(auxiliary)?;
+        Ok(PreparedWorkspace {
+            context: ContextAllocation {
+                pointer: NonNull::new(context.as_mut_ptr().cast()).ok_or(Error::Size)?,
+                marker: PhantomData,
+            },
+            seed: ContextSeedIn {
+                pointer: seed.as_ptr(),
+                marker: PhantomData,
+            },
+            auxiliary: SigningAuxIn {
+                pointer: auxiliary.as_ptr(),
+                marker: PhantomData,
+            },
+            keypair: KeypairSlot {
+                pointer: NonNull::new(keypair.as_mut_ptr().cast()).ok_or(Error::Size)?,
+                marker: PhantomData,
+            },
+            marker: PhantomData,
+        })
+    }
+
+    /// End the mapping only after custody has ended every native lifetime.
+    pub fn complete(self) -> Completion {
+        self.home.wallet_complete()
+    }
+}
+
+/// Disjoint loans of one prepared protected workspace.
+/// (´sig:wdguide:memory-key-parts´)
+pub struct PreparedWorkspace<'a> {
+    context: ContextAllocation<'a>,
+    seed: ContextSeedIn<'a>,
+    auxiliary: SigningAuxIn<'a>,
+    keypair: KeypairSlot<'a>,
+    marker: PhantomData<&'a mut WalletWorkspace>,
+}
+
+impl<'a> PreparedWorkspace<'a> {
+    pub fn into_parts(
+        self,
+    ) -> (
+        ContextAllocation<'a>,
+        ContextSeedIn<'a>,
+        SigningAuxIn<'a>,
+        KeypairSlot<'a>,
+    ) {
+        (self.context, self.seed, self.auxiliary, self.keypair)
+    }
+}
+
+/// Context allocation address borrowed from an owned workspace.
+/// (´schema:wdguide:memory-key-operands´)
+#[repr(transparent)]
+pub struct ContextAllocation<'a> {
+    pointer: NonNull<c_void>,
+    marker: PhantomData<(&'a mut NativeAlignedUnit, Rc<()>)>,
+}
+
+/// Fresh context randomization input.
+/// (´schema:wdguide:memory-key-operands´)
+#[repr(transparent)]
+pub struct ContextSeedIn<'a> {
+    pointer: *const c_uchar,
+    marker: PhantomData<(&'a NativeContextSeed, Rc<()>)>,
+}
+
+/// One auxiliary region before its native role is chosen.
+/// (´sig:wdguide:memory-key-parts´)
+pub struct SigningAuxIn<'a> {
+    pointer: *const c_uchar,
+    marker: PhantomData<(&'a NativeSigningAux, Rc<()>)>,
+}
+
+impl<'a> SigningAuxIn<'a> {
+    pub fn into_ecdsa(self) -> EcdsaAdditionalIn<'a> {
+        EcdsaAdditionalIn {
+            pointer: self.pointer.cast(),
+            marker: PhantomData,
+        }
+    }
+
+    pub fn into_bip340(self) -> Bip340AuxIn<'a> {
+        Bip340AuxIn {
+            pointer: self.pointer,
+            marker: PhantomData,
+        }
+    }
+}
+
+/// RFC6979 additional input.
+/// (´schema:wdguide:memory-key-operands´)
+#[repr(transparent)]
+pub struct EcdsaAdditionalIn<'a> {
+    pointer: *const c_void,
+    marker: PhantomData<(&'a NativeSigningAux, Rc<()>)>,
+}
+
+/// BIP340 auxiliary input.
+/// (´schema:wdguide:memory-key-operands´)
+#[repr(transparent)]
+pub struct Bip340AuxIn<'a> {
+    pointer: *const c_uchar,
+    marker: PhantomData<(&'a NativeSigningAux, Rc<()>)>,
+}
+
+/// One protected keypair region, with no initialization claim.
+/// (´proto:wdguide:memory-key-keypair´)
+pub struct KeypairSlot<'a> {
+    pointer: NonNull<Keypair>,
+    marker: PhantomData<(&'a mut Keypair, Rc<()>)>,
+}
+
+impl KeypairSlot<'_> {
+    pub fn output(&mut self) -> KeypairOut<'_> {
+        KeypairOut {
+            pointer: self.pointer.as_ptr(),
+            marker: PhantomData,
+        }
+    }
+
+    pub fn input(&self) -> KeypairIn<'_> {
+        KeypairIn {
+            pointer: self.pointer.as_ptr(),
+            marker: PhantomData,
+        }
+    }
+}
+
+/// Mutable native keypair output address.
+/// (´schema:wdguide:memory-key-operands´)
+#[repr(transparent)]
+pub struct KeypairOut<'a> {
+    pointer: *mut Keypair,
+    marker: PhantomData<(&'a mut Keypair, Rc<()>)>,
+}
+
+/// Const native keypair input address.
+/// (´schema:wdguide:memory-key-operands´)
+#[repr(transparent)]
+pub struct KeypairIn<'a> {
+    pointer: *const Keypair,
+    marker: PhantomData<(&'a Keypair, Rc<()>)>,
+}
+
+/// Native context handle whose origin is only a foreign creation result.
+/// (´proto:wdguide:memory-key-context´)
+#[repr(transparent)]
+pub struct NativeContext<'a> {
+    pointer: NonNull<Context>,
+    marker: PhantomData<(&'a mut Context, Rc<()>)>,
+}
+
+impl NativeContext<'_> {
+    pub fn input(&mut self) -> ContextIn<'_> {
+        ContextIn {
+            pointer: self.pointer.as_ptr(),
+            marker: PhantomData,
+        }
+    }
+
+    pub fn in_out(&mut self) -> ContextInOut<'_> {
+        ContextInOut {
+            pointer: self.pointer,
+            marker: PhantomData,
+        }
+    }
+}
+
+/// Const native context input address.
+/// (´schema:wdguide:memory-key-operands´)
+#[repr(transparent)]
+pub struct ContextIn<'a> {
+    pointer: *const Context,
+    marker: PhantomData<(&'a Context, Rc<()>)>,
+}
+
+/// Mutable native context input-output address.
+/// (´schema:wdguide:memory-key-operands´)
+#[repr(transparent)]
+pub struct ContextInOut<'a> {
+    pointer: NonNull<Context>,
+    marker: PhantomData<(&'a mut Context, Rc<()>)>,
+}
 
 /// Verification of protection established earlier by the hosting process.
 /// (´spec:wdguide:memory-key-protection´)
@@ -155,7 +673,7 @@ impl ScalarOwner {
     ) -> Result<Self, AcquisitionFailure> {
         let mut home = protection
             .home
-            .acquire_wallet()
+            .acquire_wallet(WalletRole::Scalar)
             .map_err(AcquisitionFailure)?;
         if let Err(cause) = home.scalar_mut().and_then(fill) {
             return Err(AcquisitionFailure(WalletFailure::new(cause, Some(home))));
@@ -179,7 +697,7 @@ impl ScalarOwner {
         Ok(Self {
             home: protection
                 .home
-                .acquire_wallet()
+                .acquire_wallet(WalletRole::Scalar)
                 .map_err(AcquisitionFailure)?,
             state: ScalarState::Restoration,
             received: 0,
@@ -338,6 +856,240 @@ mod tests {
         scalar.0.home.scalar_mut().unwrap().copy_from_slice(&bytes);
         scalar.0.received = 32;
         scalar
+    }
+
+    /// Checked arithmetic has the same meaning for distinct declared realizations.
+    /// (´dec:wdguide:memory-key-ceiling-admission´)
+    /// ´test:unit:wallet-workspace-accounting´
+    #[test]
+    fn wallet_workspace_accounting() {
+        struct Synthetic;
+        impl Realization for Synthetic {
+            type Unit = [u64; 1];
+            type Keypair = [u32; 3];
+            type Seed = [u8; 5];
+            type Aux = [u16; 4];
+            const CEILING_UNITS: usize = 6;
+        }
+
+        let native = Accounting::for_realization::<NativeRealization>(216).unwrap();
+        assert_eq!(native.context_extent, 224);
+        assert_eq!(native.keypair_offset, 224);
+        assert_eq!(native.seed_offset, 320);
+        assert_eq!(native.auxiliary_offset, 352);
+        assert_eq!(native.total, 384);
+        assert_eq!(native.page_charge(4096), Ok(4096));
+        assert!(native.aligned(4096));
+        assert!(matches!(
+            NativeLayout::from_preallocated_size(0),
+            Err(Error::Size)
+        ));
+        assert!(matches!(
+            NativeLayout::from_preallocated_size(
+                NativeRealization::CEILING_UNITS * size_of::<NativeAlignedUnit>() + 1
+            ),
+            Err(Error::Size)
+        ));
+        assert!(matches!(
+            NativeLayout::from_preallocated_size(usize::MAX),
+            Err(Error::Size)
+        ));
+        assert!(NativeLayout::from_preallocated_size(1).is_ok());
+        assert!(
+            NativeLayout::from_preallocated_size(
+                NativeRealization::CEILING_UNITS * size_of::<NativeAlignedUnit>()
+            )
+            .is_ok()
+        );
+
+        let synthetic = Accounting::for_realization::<Synthetic>(17).unwrap();
+        assert_eq!(synthetic.context_extent, 24);
+        assert_eq!(synthetic.keypair_offset, 24);
+        assert_eq!(synthetic.seed_offset, 36);
+        assert_eq!(synthetic.auxiliary_offset, 42);
+        assert_eq!(synthetic.total, 50);
+        assert_eq!(synthetic.page_charge(64), Ok(64));
+        assert!(synthetic.aligned(64));
+        assert!(Accounting::for_realization::<Synthetic>(48).is_ok());
+        assert!(matches!(
+            Accounting::for_realization::<Synthetic>(49),
+            Err(Error::Size)
+        ));
+        assert!(matches!(
+            Accounting::for_realization::<Synthetic>(usize::MAX),
+            Err(Error::Size)
+        ));
+    }
+
+    /// Mapping and entropy controls retain the workspace for accounted ending.
+    /// (´verif:wdguide:memory-key-surface´)
+    /// ´test:unit:wallet-workspace-cases´
+    #[test]
+    fn wallet_workspace_cases() {
+        const CASES: &[&str] = &[
+            "normal",
+            "budget",
+            "advice",
+            "partial-seed",
+            "partial-aux",
+            "ownership",
+            "unlock",
+            "unmap",
+            "both",
+        ];
+        if let Ok(case) = std::env::var("WALLET_WORKSPACE_CASE") {
+            run_workspace_case(&case);
+            return;
+        }
+        for case in CASES {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "wallet_key::tests::wallet_workspace_cases",
+                    "--nocapture",
+                ])
+                .env("WALLET_WORKSPACE_CASE", case)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{case}: {result:?}");
+        }
+    }
+
+    fn run_workspace_case(case: &str) {
+        let protection = protection();
+        let layout = NativeLayout::from_preallocated_size(216).unwrap();
+        let before = wallet_reserved_test();
+        if case == "budget" {
+            let mut owners = Vec::new();
+            for _ in 0..16 {
+                owners.push(full(&protection));
+            }
+            let failure = WalletWorkspace::acquire(&protection, &layout)
+                .err()
+                .unwrap();
+            assert_eq!(failure.cause(), Error::Budget);
+            assert_eq!(failure.complete(), Completion::NoResources);
+            for owner in owners {
+                assert_eq!(owner.complete().unmap(), Release::Confirmed);
+            }
+            assert_eq!(wallet_reserved_test(), before);
+            return;
+        }
+        if case == "advice" {
+            wallet_fault_test("advice");
+            let failure = WalletWorkspace::acquire(&protection, &layout)
+                .err()
+                .unwrap();
+            assert_eq!(failure.cause(), Error::Advice);
+            assert!(wallet_reserved_test() > before);
+            assert_eq!(
+                failure.complete(),
+                Completion::Erased {
+                    unlock: Release::Confirmed,
+                    unmap: Release::Confirmed
+                }
+            );
+            assert_eq!(wallet_reserved_test(), before);
+            return;
+        }
+        let mut workspace = WalletWorkspace::acquire(&protection, &layout)
+            .unwrap_or_else(|failure| panic!("workspace acquisition: {:?}", failure.cause()));
+        assert!(wallet_reserved_test() > before);
+        match case {
+            "normal" => {
+                workspace.home.workspace_mut().unwrap()[..layout.accounting.total].fill(0xa5);
+                {
+                    let parts = workspace.prepare().unwrap();
+                    let (context, seed, auxiliary, mut keypair) = parts.into_parts();
+                    assert_eq!(
+                        context.pointer.as_ptr() as usize % align_of::<NativeAlignedUnit>(),
+                        0
+                    );
+                    assert_eq!(
+                        seed.pointer as usize - context.pointer.as_ptr() as usize,
+                        layout.accounting.seed_offset
+                    );
+                    assert_eq!(
+                        auxiliary.pointer as usize - context.pointer.as_ptr() as usize,
+                        layout.accounting.auxiliary_offset
+                    );
+                    assert_eq!(
+                        keypair.pointer.as_ptr() as usize - context.pointer.as_ptr() as usize,
+                        layout.accounting.keypair_offset
+                    );
+                    let _ = keypair.output();
+                    let _ = keypair.input();
+                    let _ = auxiliary.into_bip340();
+                }
+                let bytes = workspace.home.workspace_mut().unwrap();
+                assert!(
+                    bytes[..layout.accounting.context_extent]
+                        .iter()
+                        .all(|byte| *byte == 0)
+                );
+                assert!(
+                    bytes[layout.accounting.keypair_offset..layout.accounting.seed_offset]
+                        .iter()
+                        .all(|byte| *byte == 0)
+                );
+                let (_, _, auxiliary, _) = workspace.prepare().unwrap().into_parts();
+                let _ = auxiliary.into_ecdsa();
+            }
+            "partial-seed" => {
+                assert!(matches!(
+                    workspace.prepare_with(
+                        |bytes| {
+                            bytes[..7].fill(0x5a);
+                            Err(Error::Entropy)
+                        },
+                        |_| Ok(())
+                    ),
+                    Err(Error::Entropy)
+                ));
+                assert!(workspace.prepare().is_ok());
+            }
+            "partial-aux" => {
+                assert!(matches!(
+                    workspace.prepare_with(
+                        |_| Ok(()),
+                        |bytes| {
+                            bytes[..7].fill(0x5a);
+                            Err(Error::Entropy)
+                        }
+                    ),
+                    Err(Error::Entropy)
+                ));
+                assert!(workspace.prepare().is_ok());
+            }
+            "ownership" | "unlock" | "unmap" | "both" => wallet_fault_test(case),
+            _ => panic!("unknown case: {case}"),
+        }
+        let answer = workspace.complete();
+        let expected = match case {
+            "ownership" => Completion::OwnershipRefused,
+            "unlock" => Completion::Erased {
+                unlock: Release::Unconfirmed,
+                unmap: Release::Confirmed,
+            },
+            "unmap" => Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Unconfirmed,
+            },
+            "both" => Completion::Erased {
+                unlock: Release::Unconfirmed,
+                unmap: Release::Unconfirmed,
+            },
+            _ => Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Confirmed,
+            },
+        };
+        assert_eq!(answer, expected);
+        if matches!(case, "ownership" | "unmap" | "both") {
+            assert!(wallet_reserved_test() > before);
+        } else {
+            assert_eq!(wallet_reserved_test(), before);
+        }
     }
 
     /// Actual mapping, retained failure and comparison controls run in isolated processes.
