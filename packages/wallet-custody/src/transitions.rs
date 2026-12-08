@@ -38,13 +38,13 @@ struct Reservations {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct RestRef {
+pub(crate) struct RestRef {
     slot: u32,
     generation: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum WorkKind {
+pub(crate) enum WorkKind {
     Acquire,
     Insert,
     ResolveCreation,
@@ -83,7 +83,7 @@ struct Context {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct Transition {
+pub(crate) struct Transition {
     entry: Option<Entry>,
     context: Option<Context>,
     account: Reservations,
@@ -572,6 +572,42 @@ fn associated(transition: &Transition, reply: Reply, work: WorkKind) -> bool {
         && context.work == work
         && subject_matches
         && reply.ending == Ending::Accounted
+}
+
+// Carrier construction checks the retained operation, not a public request or store answer (´judg:wdguide:custody-carrier-construction´).
+pub(crate) fn carrier_associated(
+    transition: &Transition,
+    reference: RestRef,
+    descriptor: Descriptor,
+    work: WorkKind,
+) -> bool {
+    let Some(context) = transition.context else {
+        return false;
+    };
+    if context.reference != reference || context.work != work || transition.next != Next::Work(work)
+    {
+        return false;
+    }
+    match (work, context.operation) {
+        (WorkKind::Insert, CustodyOperation::Generate(_)) => {
+            transition.entry.is_some_and(|entry| {
+                entry.descriptor == descriptor && entry.material == Material::Candidate
+            })
+        }
+        (WorkKind::Load, CustodyOperation::Restore(subject)) => {
+            subject == descriptor
+                && transition
+                    .entry
+                    .is_none_or(|entry| entry.descriptor == descriptor)
+        }
+        (WorkKind::ResolveCreation, CustodyOperation::ResolveCreation(subject)) => {
+            subject == descriptor
+                && transition
+                    .entry
+                    .is_some_and(|entry| entry.descriptor == descriptor)
+        }
+        _ => false,
+    }
 }
 
 fn wait(mut transition: Transition) -> Transition {
@@ -1260,11 +1296,23 @@ fn stop_finished(state: StopState) -> Option<Next> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FrozenCustodyRequest, GenerationSpec, request};
+    use crate::{
+        FrozenCustodyRequest, GenerationSpec,
+        execution::{ProtectedSink, ScalarOwnerRef, SealedRow},
+        request,
+    };
     use std::{marker::PhantomData, rc::Rc};
     use wallet_descriptor_types::{DescriptorType, KeyType, Program};
     use wallet_rest_types::{
         DescriptorRows, EnumerationAnswer, KeyStore, RestAllowance, RestCause, RestPhase,
+    };
+    use wallet_secret_memory::{
+        credential::OperationsProtection,
+        socket::{StdTcpReadHalf, StdTcpWriteHalf, StdUnixReadHalf, StdUnixWriteHalf},
+        wallet_key::{
+            Completion, FullScalar, KeyProtection, Release, TransferOutcome, TransferReport,
+            XOnlyScalar,
+        },
     };
 
     fn d() -> Descriptor {
@@ -2823,5 +2871,400 @@ mod tests {
             .next,
             Next::Complete(CustodyAnswer::Unresolved(d(), CustodyPhase::Retiring))
         );
+    }
+
+    fn xonly_descriptor() -> Descriptor {
+        Descriptor::decode(b"single-key/v1", b"secp256k1-xonly/v1", &[1, 2], &[1; 32]).unwrap()
+    }
+
+    fn insert_work(descriptor: Descriptor) -> Transition {
+        let spec = GenerationSpec::new(
+            descriptor.descriptor_type(),
+            descriptor.key_type(),
+            descriptor.program(),
+        )
+        .unwrap();
+        let started = begin(empty(), CustodyOperation::Generate(spec), admission());
+        let result = acquired(
+            started,
+            Reply {
+                reference: reference(),
+                subject: descriptor,
+                generation_spec: Some(spec),
+                ending: Ending::Accounted,
+                validation: Validation::Valid,
+                destination: false,
+            },
+            Some(descriptor),
+            false,
+            true,
+        );
+        assert_eq!(result.next, Next::Work(WorkKind::Insert));
+        result
+    }
+
+    fn load_work(descriptor: Descriptor) -> Transition {
+        let started = begin(empty(), CustodyOperation::Restore(descriptor), admission());
+        let result = restore_prepared(
+            started,
+            Reply {
+                subject: descriptor,
+                validation: Validation::Valid,
+                destination: true,
+                ..reply(Validation::Valid)
+            },
+        );
+        assert_eq!(result.next, Next::Work(WorkKind::Load));
+        result
+    }
+
+    fn resolve_work(descriptor: Descriptor) -> Transition {
+        let result = begin(
+            empty(),
+            CustodyOperation::ResolveCreation(descriptor),
+            admission(),
+        );
+        assert_eq!(result.next, Next::Work(WorkKind::ResolveCreation));
+        result
+    }
+
+    fn transfer_ready(future: impl std::future::Future<Output = TransferReport>) -> TransferReport {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(report) => report,
+            std::task::Poll::Pending => panic!("a std socket transfer must finish in this case"),
+        }
+    }
+
+    fn confirmed(completion: Completion) {
+        assert_eq!(
+            completion,
+            Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Confirmed,
+            }
+        );
+    }
+
+    fn run_carrier_case(case: &str, budget: usize) {
+        let protection = KeyProtection::verify(budget).unwrap();
+        let descriptor = if case == "xonly-tcp" {
+            xonly_descriptor()
+        } else {
+            d()
+        };
+        match case {
+            "full-unix" | "xonly-tcp" => {
+                let source_state = insert_work(descriptor);
+                let destination_state = load_work(descriptor);
+                if case == "full-unix" {
+                    let mut source = FullScalar::generate(&protection).unwrap_or_else(|failure| {
+                        panic!("source acquisition: {:?}", failure.cause())
+                    });
+                    let mut destination = FullScalar::restoration_destination(&protection)
+                        .unwrap_or_else(|failure| {
+                            panic!("destination acquisition: {:?}", failure.cause())
+                        });
+                    let (mut local, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                    {
+                        let mut row = SealedRow::new(
+                            &source_state,
+                            reference(),
+                            descriptor,
+                            ScalarOwnerRef::Full(&mut source),
+                        )
+                        .unwrap();
+                        let mut sink = ProtectedSink::new(
+                            &destination_state,
+                            reference(),
+                            descriptor,
+                            ScalarOwnerRef::Full(&mut destination),
+                        )
+                        .unwrap();
+                        let out =
+                            transfer_ready(row.write_to(&mut StdUnixWriteHalf::new(&mut local)));
+                        assert_eq!(out.outcome(), TransferOutcome::Complete);
+                        assert_eq!(out.accepted(), 32);
+                        let incoming =
+                            transfer_ready(sink.read_from(&mut StdUnixReadHalf::new(&mut peer)));
+                        assert_eq!(incoming.outcome(), TransferOutcome::Complete);
+                        assert_eq!(incoming.accepted(), 32);
+                        assert_eq!(
+                            transfer_ready(row.write_to(&mut StdUnixWriteHalf::new(&mut local)))
+                                .outcome(),
+                            TransferOutcome::ProtocolMismatch
+                        );
+                    }
+                    confirmed(source.complete());
+                    confirmed(destination.complete());
+                } else {
+                    let mut source = XOnlyScalar::generate(&protection).unwrap_or_else(|failure| {
+                        panic!("source acquisition: {:?}", failure.cause())
+                    });
+                    let mut destination = XOnlyScalar::restoration_destination(&protection)
+                        .unwrap_or_else(|failure| {
+                            panic!("destination acquisition: {:?}", failure.cause())
+                        });
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let mut local =
+                        std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                    let (mut peer, _) = listener.accept().unwrap();
+                    {
+                        let mut row = SealedRow::new(
+                            &source_state,
+                            reference(),
+                            descriptor,
+                            ScalarOwnerRef::XOnly(&mut source),
+                        )
+                        .unwrap();
+                        let mut sink = ProtectedSink::new(
+                            &destination_state,
+                            reference(),
+                            descriptor,
+                            ScalarOwnerRef::XOnly(&mut destination),
+                        )
+                        .unwrap();
+                        let out =
+                            transfer_ready(row.write_to(&mut StdTcpWriteHalf::new(&mut local)));
+                        assert_eq!(out.outcome(), TransferOutcome::Complete);
+                        assert_eq!(out.accepted(), 32);
+                        let incoming =
+                            transfer_ready(sink.read_from(&mut StdTcpReadHalf::new(&mut peer)));
+                        assert_eq!(incoming.outcome(), TransferOutcome::Complete);
+                        assert_eq!(incoming.accepted(), 32);
+                    }
+                    confirmed(source.complete());
+                    confirmed(destination.complete());
+                }
+            }
+            "resolve" => {
+                let mut source = FullScalar::generate(&protection)
+                    .unwrap_or_else(|failure| panic!("source acquisition: {:?}", failure.cause()));
+                let mut destination = FullScalar::restoration_destination(&protection)
+                    .unwrap_or_else(|failure| {
+                        panic!("destination acquisition: {:?}", failure.cause())
+                    });
+                let (mut local, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                {
+                    let mut row = SealedRow::new(
+                        &insert_work(descriptor),
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut source),
+                    )
+                    .unwrap();
+                    let mut sink = ProtectedSink::new(
+                        &resolve_work(descriptor),
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut destination),
+                    )
+                    .unwrap();
+                    let out = transfer_ready(row.write_to(&mut StdUnixWriteHalf::new(&mut local)));
+                    assert_eq!(out.outcome(), TransferOutcome::Complete);
+                    let incoming =
+                        transfer_ready(sink.read_from(&mut StdUnixReadHalf::new(&mut peer)));
+                    assert_eq!(incoming.outcome(), TransferOutcome::Complete);
+                    assert_eq!(incoming.accepted(), 32);
+                }
+                confirmed(source.complete());
+                confirmed(destination.complete());
+            }
+            "partial" => {
+                use std::io::Write;
+                let mut destination = FullScalar::restoration_destination(&protection)
+                    .unwrap_or_else(|failure| {
+                        panic!("destination acquisition: {:?}", failure.cause())
+                    });
+                let (mut local, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                peer.write_all(&[7; 7]).unwrap();
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+                {
+                    let mut sink = ProtectedSink::new(
+                        &load_work(descriptor),
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut destination),
+                    )
+                    .unwrap();
+                    let report =
+                        transfer_ready(sink.read_from(&mut StdUnixReadHalf::new(&mut local)));
+                    assert_eq!(report.outcome(), TransferOutcome::Incomplete);
+                    assert_eq!(report.accepted(), 7);
+                    let replay =
+                        transfer_ready(sink.read_from(&mut StdUnixReadHalf::new(&mut local)));
+                    assert_eq!(replay.outcome(), TransferOutcome::ProtocolMismatch);
+                    assert_eq!(replay.accepted(), 7);
+                }
+                confirmed(destination.complete());
+            }
+            "unpolled" => {
+                let mut source = FullScalar::generate(&protection)
+                    .unwrap_or_else(|failure| panic!("source acquisition: {:?}", failure.cause()));
+                let (mut local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                {
+                    let mut row = SealedRow::new(
+                        &insert_work(descriptor),
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut source),
+                    )
+                    .unwrap();
+                    drop(row.write_to(&mut StdUnixWriteHalf::new(&mut local)));
+                    let replay =
+                        transfer_ready(row.write_to(&mut StdUnixWriteHalf::new(&mut local)));
+                    assert_eq!(replay.outcome(), TransferOutcome::ProtocolMismatch);
+                    assert_eq!(replay.accepted(), 0);
+                }
+                confirmed(source.complete());
+            }
+            "association" => {
+                let insert = insert_work(descriptor);
+                let load = load_work(descriptor);
+                let mut source = FullScalar::generate(&protection)
+                    .unwrap_or_else(|failure| panic!("source acquisition: {:?}", failure.cause()));
+                let mut destination = FullScalar::restoration_destination(&protection)
+                    .unwrap_or_else(|failure| {
+                        panic!("destination acquisition: {:?}", failure.cause())
+                    });
+                assert!(
+                    SealedRow::new(
+                        &load,
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut source)
+                    )
+                    .is_none()
+                );
+                assert!(
+                    ProtectedSink::new(
+                        &insert,
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut destination)
+                    )
+                    .is_none()
+                );
+                assert!(
+                    SealedRow::new(
+                        &insert,
+                        reference(),
+                        d2(),
+                        ScalarOwnerRef::Full(&mut source)
+                    )
+                    .is_none()
+                );
+                assert!(
+                    ProtectedSink::new(
+                        &load,
+                        reference(),
+                        d2(),
+                        ScalarOwnerRef::Full(&mut destination)
+                    )
+                    .is_none()
+                );
+                assert!(
+                    SealedRow::new(
+                        &insert,
+                        RestRef {
+                            slot: 1,
+                            generation: 1
+                        },
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut source)
+                    )
+                    .is_none()
+                );
+                assert!(
+                    ProtectedSink::new(
+                        &load,
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut source)
+                    )
+                    .is_none()
+                );
+                assert!(
+                    SealedRow::new(
+                        &insert,
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::Full(&mut destination)
+                    )
+                    .is_none()
+                );
+                let mut xonly = XOnlyScalar::generate(&protection).err();
+                assert!(xonly.is_some());
+                let failure = xonly.take().unwrap();
+                assert_eq!(failure.cause(), wallet_secret_memory::Error::Budget);
+                assert_eq!(failure.complete(), Completion::NoResources);
+                confirmed(source.complete());
+                confirmed(destination.complete());
+                let mut xonly = XOnlyScalar::generate(&protection)
+                    .unwrap_or_else(|failure| panic!("x-only acquisition: {:?}", failure.cause()));
+                assert!(
+                    SealedRow::new(
+                        &insert,
+                        reference(),
+                        descriptor,
+                        ScalarOwnerRef::XOnly(&mut xonly)
+                    )
+                    .is_none()
+                );
+                confirmed(xonly.complete());
+            }
+            other => panic!("unknown carrier case: {other}"),
+        }
+    }
+
+    /// Real protected owners and the existing reducers supply carrier associations.
+    /// (´verif:wdguide:custody-carrier-construction´)
+    /// ´test:unit:custody-carrier-cases´
+    #[test]
+    fn custody_carrier_cases() {
+        const CASES: &[&str] = &[
+            "full-unix",
+            "xonly-tcp",
+            "resolve",
+            "partial",
+            "unpolled",
+            "association",
+        ];
+        if let Ok(case) = std::env::var("CUSTODY_CARRIER_CASE") {
+            OperationsProtection::for_credential().unwrap();
+            let budget: usize = std::env::var("CUSTODY_CARRIER_BUDGET")
+                .unwrap()
+                .parse()
+                .unwrap();
+            std::thread::spawn(move || run_carrier_case(&case, budget))
+                .join()
+                .unwrap();
+            return;
+        }
+        let output = std::process::Command::new("python3")
+            .args(["-c", "import os; print(os.sysconf('SC_PAGESIZE'))"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let page: usize = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let budget = page.checked_mul(2).unwrap();
+        for case in CASES {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "transitions::tests::custody_carrier_cases",
+                    "--nocapture",
+                ])
+                .env("CUSTODY_CARRIER_CASE", case)
+                .env("CUSTODY_CARRIER_BUDGET", budget.to_string())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{case}: {output:?}");
+        }
     }
 }

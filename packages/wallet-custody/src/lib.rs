@@ -1,5 +1,117 @@
 //! Public custody control values and private transitions (´guide:wdguide:custody´).
+//!
+//! The sealed carriers expose neither construction nor a byte view
+//! (´verif:wdguide:custody-carrier-construction´).
+//!
+//! ```compile_fail,E0451
+//! use wallet_custody::SealedRow;
+//! fn forge() -> SealedRow<'static> {
+//!     SealedRow { lease: panic!(), _descriptor: panic!(), _reference: panic!() }
+//! }
+//! ```
+//!
+//! ```compile_fail,E0451
+//! use wallet_custody::ProtectedSink;
+//! fn forge() -> ProtectedSink<'static> {
+//!     ProtectedSink { lease: panic!(), _descriptor: panic!(), _reference: panic!() }
+//! }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use wallet_custody::SealedRow;
+//! fn bytes(row: &SealedRow<'_>) { let _ = row.bytes(); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use wallet_custody::ProtectedSink;
+//! fn bytes(sink: &ProtectedSink<'_>) { let _ = sink.bytes(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_custody::SealedRow;
+//! fn copy<T: Copy>() {}
+//! fn absent() { copy::<SealedRow<'static>>(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_custody::ProtectedSink;
+//! fn copy<T: Copy>() {}
+//! fn absent() { copy::<ProtectedSink<'static>>(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_custody::SealedRow;
+//! fn clone<T: Clone>() {}
+//! fn absent() { clone::<SealedRow<'static>>(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_custody::ProtectedSink;
+//! fn clone<T: Clone>() {}
+//! fn absent() { clone::<ProtectedSink<'static>>(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_custody::SealedRow;
+//! fn send<T: Send>() {}
+//! fn absent() { send::<SealedRow<'static>>(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_custody::ProtectedSink;
+//! fn send<T: Send>() {}
+//! fn absent() { send::<ProtectedSink<'static>>(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_custody::SealedRow;
+//! fn sync<T: Sync>() {}
+//! fn absent() { sync::<SealedRow<'static>>(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_custody::ProtectedSink;
+//! fn sync<T: Sync>() {}
+//! fn absent() { sync::<ProtectedSink<'static>>(); }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! struct Foreign;
+//! impl wallet_secret_memory::socket::SocketWriteHalf for Foreign {}
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use wallet_custody::SocketWriteHalf;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use wallet_custody::TransferReport;
+//! ```
+//!
+//! ```compile_fail,E0499
+//! use wallet_secret_memory::wallet_key::FullScalar;
+//! fn overlap(owner: &mut FullScalar) {
+//!     let first = owner.outbound().unwrap();
+//!     let second = owner.outbound().unwrap();
+//!     let _ = (first, second);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0505
+//! use wallet_secret_memory::wallet_key::FullScalar;
+//! fn finish(owner: FullScalar) {
+//!     let mut owner = owner;
+//!     let loan = owner.outbound().unwrap();
+//!     let _ = owner.complete();
+//!     let _ = loan;
+//! }
+//! ```
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "The closed custody executor is not implemented")
+)]
+mod execution;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "The closed custody executor is not implemented")
@@ -12,6 +124,7 @@ mod request;
 mod transitions;
 mod values;
 
+pub use execution::{ProtectedSink, SealedRow};
 pub use request::{CustodyCompletion, CustodyRequest, FrozenCustodyRequest};
 pub use values::{
     CustodyAnswer, CustodyCause, CustodyOperation, CustodyPhase, GenerationSpec,

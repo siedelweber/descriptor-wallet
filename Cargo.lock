@@ -267,6 +267,7 @@ version = "0.1.0"
 dependencies = [
  "wallet-descriptor-types",
  "wallet-rest-types",
+ "wallet-secret-memory",
 ]
 
 [[package]]
