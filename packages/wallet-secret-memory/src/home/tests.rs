@@ -489,7 +489,7 @@ pub(crate) fn child_case(test: &str, cases: &[&str]) -> Option<String> {
     None
 }
 
-fn set_fault(case: &str) {
+pub(super) fn set_fault(case: &str) {
     FAULT.with_borrow_mut(|state| {
         *state = Fault {
             active: true,
@@ -504,6 +504,16 @@ fn set_fault(case: &str) {
             ..Fault::default()
         };
     });
+}
+
+pub(super) fn wallet_unmap_attempts() -> usize {
+    FAULT.with_borrow(|state| {
+        state
+            .events
+            .iter()
+            .filter(|event| **event == "unmap")
+            .count()
+    })
 }
 
 fn present(address: usize) -> bool {

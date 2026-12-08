@@ -78,7 +78,7 @@ impl ProcessIdentity {
 
 /// Process-start protection and the declared total mapping budget.
 /// (´def:wdguide:memory-owner´)
-struct Protection {
+pub(crate) struct Protection {
     page: usize,
     budget: usize,
     process: ProcessIdentity,
@@ -167,6 +167,66 @@ impl Drop for Staging<'_> {
 }
 
 impl Protection {
+    /// Verify the process-start protection and its already established budget.
+    /// (´spec:wdguide:memory-key-protection´)
+    pub(crate) fn verify_wallet(budget: usize) -> Result<Self, Error> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(Error::Platform);
+        }
+        if BUDGET.get().copied() != Some(budget) {
+            return Err(Error::Budget);
+        }
+        verify_process()?;
+        let page = (*PAGE_SIZE.get_or_init(page_size))?;
+        Ok(Self {
+            page,
+            budget,
+            process: ProcessIdentity::acquire()?,
+        })
+    }
+
+    /// Retain the mapped home on every refusal after map succeeds.
+    /// (´dec:wdguide:memory-key-map-caller-admission´)
+    /// (´dec:wdguide:memory-key-advice-caller-admission´)
+    /// (´dec:wdguide:memory-key-lock-caller-admission´)
+    pub(crate) fn acquire_wallet(&self) -> Result<Home, WalletFailure> {
+        if !self.process.is_current() {
+            return Err(WalletFailure::new(Error::Process, None));
+        }
+        verify_process().map_err(|cause| WalletFailure::new(cause, None))?;
+        let size = 32_usize;
+        let len = size
+            .checked_add(self.page - 1)
+            .ok_or_else(|| WalletFailure::new(Error::Size, None))?
+            / self.page
+            * self.page;
+        if len > self.budget || len > isize::MAX as usize {
+            return Err(WalletFailure::new(Error::Budget, None));
+        }
+        RESERVED
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                n.checked_add(len).filter(|v| *v <= self.budget)
+            })
+            .map_err(|_| WalletFailure::new(Error::Budget, None))?;
+        let mut home = match Home::map(len, self.process.share()) {
+            Ok(home) => home,
+            Err(cause) => {
+                RESERVED.fetch_sub(len, Ordering::SeqCst);
+                return Err(WalletFailure::new(cause, None));
+            }
+        };
+        if home.pointer.is_null() {
+            return Err(WalletFailure::new(Error::Mapping, Some(home)));
+        }
+        if let Err(cause) = home.protect() {
+            return Err(WalletFailure::new(cause, Some(home)));
+        }
+        if let Err(cause) = home.lock() {
+            return Err(WalletFailure::new(cause, Some(home)));
+        }
+        Ok(home)
+    }
+
     /// Establish exactly the two locked pages of the credential process.
     /// (´alg:wdguide:memory-establish´)
     /// # Errors
@@ -350,7 +410,7 @@ fn page_size() -> Result<usize, Error> {
 /// A non-copying owner, with no public byte view or implicit cloning/formatting.
 /// Only moves of this pointer-bearing handle are allowed; mapping bytes stay put.
 /// (´def:wdguide:memory-owner´)
-struct Home {
+pub(crate) struct Home {
     pointer: *mut c_void,
     len: usize,
     process: ProcessIdentity,
@@ -367,6 +427,63 @@ impl std::fmt::Debug for Home {
 }
 
 impl Home {
+    pub(crate) fn scalar_mut(&mut self) -> Result<&mut [u8], Error> {
+        self.checked_bytes()?.get_mut(..32).ok_or(Error::Size)
+    }
+
+    pub(crate) fn scalar_region(&self, complete: bool) -> Result<&[u8], Error> {
+        if !complete {
+            return Err(Error::Size);
+        }
+        self.checked_readonly()?.get(..32).ok_or(Error::Size)
+    }
+
+    #[expect(unsafe_code, reason = "shared owned scalar mapping bytes")]
+    fn checked_readonly(&self) -> Result<&[u8], Error> {
+        if self.released {
+            return Err(Error::Mapping);
+        }
+        let current = self.process.is_current();
+        #[cfg(test)]
+        let current = current && !tests::refuse_ownership();
+        if !current {
+            return Err(Error::Process);
+        }
+        if self.pointer.is_null() {
+            return Err(Error::Mapping);
+        }
+        // SAFETY: This method checked that the mapping is unreleased, belongs to this process and has a non-null pointer, with no intervening fork or mapping invalidation. The original readable anonymous allocation is initialized, has u8 alignment and a full length within one allocation and isize::MAX. The sole caller home::Home::scalar_region returns only the checked 32-byte scalar subrange and is called only by wallet_key::FullScalar::scalar_in, wallet_key::FullScalar::scalar_equal, wallet_key::XOnlyScalar::scalar_in and wallet_key::XOnlyScalar::scalar_equal for complete scalar fields; workspace and credential homes are excluded. The shared self borrow bounds the slice lifetime; those callers exclude mutation, native writes and release for that lifetime, while other shared reads may coexist.
+        // (´cav:wdguide:memory-site-readonly´)
+        let view = unsafe { std::slice::from_raw_parts(self.pointer.cast(), self.len) };
+        Ok(view)
+    }
+
+    pub(crate) fn wallet_complete(self) -> crate::wallet_key::Completion {
+        use crate::wallet_key::{Completion, Release};
+        match self.complete() {
+            Ok(()) => Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Confirmed,
+            },
+            Err(CompletionError::OwnershipRefused) => Completion::OwnershipRefused,
+            Err(CompletionError::Cleanup {
+                unlock_failed,
+                unmap_failed,
+            }) => Completion::Erased {
+                unlock: if unlock_failed {
+                    Release::Unconfirmed
+                } else {
+                    Release::Confirmed
+                },
+                unmap: if unmap_failed {
+                    Release::Unconfirmed
+                } else {
+                    Release::Confirmed
+                },
+            },
+        }
+    }
+
     // Justified: Only this owner creates anonymous mappings under the inventoried exception.
     #[expect(unsafe_code, reason = "owned anonymous mapping")]
     fn map(len: usize, process: ProcessIdentity) -> Result<Self, Error> {
@@ -470,6 +587,37 @@ impl Home {
         // (´cav:wdguide:memory-site-unmap´)
         unsafe { rustix::mm::munmap(self.pointer, self.len) }
     }
+}
+
+pub(crate) struct WalletFailure {
+    pub(crate) cause: Error,
+    pub(crate) home: Option<Home>,
+}
+
+impl WalletFailure {
+    pub(crate) fn new(cause: Error, home: Option<Home>) -> Self {
+        Self { cause, home }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn establish_wallet_test(budget: usize) -> Result<(), Error> {
+    Protection::establish(budget).map(|_| ())
+}
+
+#[cfg(test)]
+pub(crate) fn wallet_fault_test(case: &str) {
+    tests::set_fault(case);
+}
+
+#[cfg(test)]
+pub(crate) fn wallet_reserved_test() -> usize {
+    RESERVED.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn wallet_unmap_attempts_test() -> usize {
+    tests::wallet_unmap_attempts()
 }
 
 impl Drop for Home {

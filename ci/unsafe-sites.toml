@@ -47,3 +47,11 @@ label = "cav:wdguide:memory-site-unmap"
 admission = "dec:wdguide:memory-site-unmap-admission"
 expression = " rustix::mm::munmap(self.pointer, self.len) "
 safety = "This single owner releases its original page-aligned mapping and full length exactly once; no Rust reference survives and no later operation uses the pointer. (´cav:wdguide:memory-site-unmap´)"
+
+[[sites]]
+path = "packages/wallet-secret-memory/src/home.rs"
+item = "home::Home::checked_readonly"
+label = "cav:wdguide:memory-site-readonly"
+admission = "dec:wdguide:memory-key-readonly-site-admission"
+expression = " std::slice::from_raw_parts(self.pointer.cast(), self.len) "
+safety = "This method checked that the mapping is unreleased, belongs to this process and has a non-null pointer, with no intervening fork or mapping invalidation. The original readable anonymous allocation is initialized, has u8 alignment and a full length within one allocation and isize::MAX. The sole caller home::Home::scalar_region returns only the checked 32-byte scalar subrange and is called only by wallet_key::FullScalar::scalar_in, wallet_key::FullScalar::scalar_equal, wallet_key::XOnlyScalar::scalar_in and wallet_key::XOnlyScalar::scalar_equal for complete scalar fields; workspace and credential homes are excluded. The shared self borrow bounds the slice lifetime; those callers exclude mutation, native writes and release for that lifetime, while other shared reads may coexist. (´cav:wdguide:memory-site-readonly´)"
