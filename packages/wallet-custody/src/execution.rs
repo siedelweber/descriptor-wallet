@@ -121,9 +121,6 @@ fn native_layout() -> Result<NativeLayout, Error> {
     NativeLayout::from_preallocated_size(native_context_size())
 }
 
-#[cfg(test)]
-mod representation;
-
 pub(crate) enum ScalarOwnerRef<'a> {
     Full(&'a mut FullScalar),
     XOnly(&'a mut XOnlyScalar),
@@ -224,5 +221,21 @@ impl<'loan> ProtectedSink<'loan> {
         'loan: 'b,
     {
         self.lease.read_from(half)
+    }
+}
+
+#[cfg(test)]
+mod representation;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Accept the actual fixed-flag query through the private checked layout.
+    /// (´verif:wdguide:custody-native-query´)
+    /// ´test:unit:custody-native-query´
+    #[test]
+    fn custody_native_query() {
+        assert_eq!(native_layout().err(), None);
     }
 }
