@@ -171,3 +171,11 @@ unsafe extern "C" {
         auxiliary: Bip340AuxIn<'c>,
     ) -> c_int;
 }'''
+
+[[sites]]
+path = "packages/wallet-custody/src/execution.rs"
+item = "execution::native_context_size"
+label = "cav:wdguide:custody-native-query"
+admission = "dec:wdguide:custody-native-query-site-admission"
+expression = " context_preallocated_size(secp256k1_sys::SECP256K1_START_NONE) "
+safety = "This calls only the admitted context-size declaration with the binding's fixed NONE flag, which corresponds to the header's SECP256K1_CONTEXT_NONE, and relies on the declaration's agreement with the linked archive. It receives no pointer or secret, writes no caller buffer, reads no static and creates no native context lifetime. With this flag the selected implementation takes neither flag-error branch, so no callback runs. A Rust panic from the binding's extern C callback cannot unwind into C: it aborts at that boundary under panic=unwind or directly under panic=abort. The sole production caller native_layout passes the result directly to NativeLayout::from_preallocated_size; zero or a layout disagreement is a definition defect, never a substitute size. (´cav:wdguide:custody-native-query´)"

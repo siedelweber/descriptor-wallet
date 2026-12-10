@@ -4,11 +4,12 @@ use std::future::Future;
 use secp256k1_sys::{NonceFn, PublicKey, Signature, XOnlyPublicKey};
 use wallet_descriptor_types::{Descriptor, KeyType};
 use wallet_secret_memory::{
+    Error,
     socket::{SocketReadHalf, SocketWriteHalf},
     wallet_key::{
         Bip340AuxIn, ContextAllocation, ContextIn, ContextInOut, ContextSeedIn, EcdsaAdditionalIn,
-        FullScalar, KeypairIn, KeypairOut, NativeContext, ScalarIn, ScalarInbound, ScalarOutbound,
-        TransferReport, XOnlyScalar,
+        FullScalar, KeypairIn, KeypairOut, NativeContext, NativeLayout, ScalarIn, ScalarInbound,
+        ScalarOutbound, TransferReport, XOnlyScalar,
     },
 };
 
@@ -102,6 +103,22 @@ unsafe extern "C" {
         keypair: KeypairIn<'b>,
         auxiliary: Bip340AuxIn<'c>,
     ) -> c_int;
+}
+
+#[expect(unsafe_code, reason = "fixed native context size query")]
+#[allow(
+    clippy::let_and_return,
+    reason = "the admitted query site returns its named bytes binding"
+)]
+fn native_context_size() -> usize {
+    // SAFETY: This calls only the admitted context-size declaration with the binding's fixed NONE flag, which corresponds to the header's SECP256K1_CONTEXT_NONE, and relies on the declaration's agreement with the linked archive. It receives no pointer or secret, writes no caller buffer, reads no static and creates no native context lifetime. With this flag the selected implementation takes neither flag-error branch, so no callback runs. A Rust panic from the binding's extern C callback cannot unwind into C: it aborts at that boundary under panic=unwind or directly under panic=abort. The sole production caller native_layout passes the result directly to NativeLayout::from_preallocated_size; zero or a layout disagreement is a definition defect, never a substitute size.
+    // (´cav:wdguide:custody-native-query´)
+    let bytes = unsafe { context_preallocated_size(secp256k1_sys::SECP256K1_START_NONE) };
+    bytes
+}
+
+fn native_layout() -> Result<NativeLayout, Error> {
+    NativeLayout::from_preallocated_size(native_context_size())
 }
 
 #[cfg(test)]
