@@ -8,6 +8,12 @@
 /* Compiled shape and prototype measurements only. The object is never linked.
  * (´spec:wdguide:custody-native-representation-c´) */
 
+/* Check the target C premises of the binding's size_t alias.
+ * (´verif:wdguide:custody-native-target-checks´) */
+_Static_assert(sizeof(size_t) == sizeof(void *), "size_t and pointer size differ");
+_Static_assert(_Alignof(size_t) == _Alignof(void *),
+               "size_t and pointer alignment differ");
+
 typedef rustsecp256k1_v0_14_context Ctx;
 typedef rustsecp256k1_v0_14_pubkey Pk;
 typedef rustsecp256k1_v0_14_xonly_pubkey Xpk;

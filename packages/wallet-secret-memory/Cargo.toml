@@ -13,5 +13,8 @@ zeroize = { version = "=1.9.1", default-features = false }
 getrandom = { version = "=0.4.3", default-features = false }
 tracing = { version = "=0.1.44", features = ["std", "attributes"] }
 
+[dev-dependencies]
+secp256k1-sys = { version = "0.14.1", git = "https://github.com/siedelweber/rust-secp256k1", rev = "bb5d882fef10d460e39992e5351e5b5095e5b429", default-features = false }
+
 [lints]
 workspace = true

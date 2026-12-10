@@ -260,6 +260,42 @@ const _: () = {
     assert!(size_of::<NativeSigningAux>() > 0);
 };
 
+#[cfg(test)]
+mod target_relations {
+    use super::{Keypair, NativeAlignedUnit, NativeRealization, Realization};
+    use std::mem::{align_of, size_of};
+
+    // Compare the actual private mirrors with the selected binding in each target test build.
+    // (´spec:wdguide:custody-native-target-relations´)
+    const _: () = {
+        assert!(size_of::<Keypair>() == size_of::<secp256k1_sys::Keypair>());
+        assert!(align_of::<Keypair>() == align_of::<secp256k1_sys::Keypair>());
+
+        let binding_unit = size_of::<secp256k1_sys::types::AlignedType>();
+        let binding_alignment = align_of::<secp256k1_sys::types::AlignedType>();
+        assert!(size_of::<NativeAlignedUnit>() == binding_unit);
+        assert!(align_of::<NativeAlignedUnit>() == binding_alignment);
+        assert!(size_of::<<NativeRealization as Realization>::Unit>() == binding_unit);
+        assert!(align_of::<<NativeRealization as Realization>::Unit>() == binding_alignment);
+        assert!(binding_unit == binding_alignment);
+        assert!(binding_alignment >= align_of::<u64>());
+        assert!(binding_alignment >= align_of::<u128>());
+        assert!(binding_alignment >= align_of::<f64>());
+        assert!(binding_alignment >= align_of::<usize>());
+        assert!(binding_alignment >= align_of::<*const ()>());
+
+        let Some(ceiling_bytes) =
+            NativeRealization::CEILING_UNITS.checked_mul(size_of::<NativeAlignedUnit>())
+        else {
+            panic!("native context ceiling overflows");
+        };
+        assert!(ceiling_bytes > 0);
+        assert!(ceiling_bytes % binding_unit == 0);
+        assert!(ceiling_bytes % binding_alignment == 0);
+        assert!(align_of::<NativeAlignedUnit>() >= binding_alignment);
+    };
+}
+
 #[derive(Clone, Copy)]
 struct Accounting {
     context_extent: usize,
