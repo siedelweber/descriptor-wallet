@@ -124,6 +124,40 @@
 //! fn consume(_: ContextSeedIn<'_>) {}
 //! fn twice(seed: ContextSeedIn<'_>) { consume(seed); consume(seed); }
 //! ```
+//!
+//! The checked scalar loan stays with its protected owner and is consumed once
+//! (´verif:wdguide:custody-native-scalar-check-site´).
+//!
+//! ```compile_fail,E0505
+//! use wallet_secret_memory::wallet_key::FullScalar;
+//! fn finish(owner: FullScalar) {
+//!     let loan = owner.scalar_in().unwrap();
+//!     let _ = owner.complete();
+//!     drop(loan);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0502
+//! use wallet_secret_memory::wallet_key::FullScalar;
+//! fn overlap(owner: &mut FullScalar) {
+//!     let shared = owner.scalar_in().unwrap();
+//!     let exclusive = owner.outbound().unwrap();
+//!     drop((shared, exclusive));
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::ScalarIn;
+//! fn transfer(loan: ScalarIn<'static>) {
+//!     std::thread::spawn(move || drop(loan));
+//! }
+//! ```
+//!
+//! ```compile_fail,E0382
+//! use wallet_secret_memory::wallet_key::ScalarIn;
+//! fn consume(_: ScalarIn<'_>) {}
+//! fn twice(loan: ScalarIn<'_>) { consume(loan); consume(loan); }
+//! ```
 
 #[allow(
     dead_code,

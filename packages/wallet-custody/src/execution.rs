@@ -142,6 +142,8 @@ enum ContextState {
     Live,
     Randomizing,
     Randomized,
+    ScalarChecking,
+    ScalarChecked,
     Destroying,
     Ended,
 }
@@ -164,14 +166,7 @@ impl ContextStateGuard {
     }
 
     fn require_ended(&self) {
-        if matches!(
-            self.state,
-            ContextState::Creating
-                | ContextState::Live
-                | ContextState::Randomizing
-                | ContextState::Randomized
-                | ContextState::Destroying
-        ) {
+        if !matches!(self.state, ContextState::Fresh | ContextState::Ended) {
             std::process::abort();
         }
     }
@@ -232,9 +227,33 @@ impl<'a> ContextSession<'a> {
         self.state.state = ContextState::Randomized;
     }
 
+    #[expect(unsafe_code, reason = "owned protected scalar validation")]
+    fn verify_scalar(&mut self, owner: &FullScalar) -> Result<bool, Error> {
+        if self.state.state != ContextState::Randomized || self.context.is_none() {
+            std::process::abort();
+        }
+        let scalar = owner.scalar_in()?;
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        self.state.state = ContextState::ScalarChecking;
+        let context = handle.input();
+        // SAFETY: The sole caller ReservationBatch::exercise_contexts retains the complete generated FullScalar and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from FullScalar::scalar_in covering the initialized readable 32-byte field. Their protected backing is disjoint and remains live with no mutation, release, fork, conflicting access or other native work throughout the call and loans. The account is ScalarChecking and retains both owners until the call returns; the context remains owned until destruction returns. C retains neither input pointer and writes no caller output buffer. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. Only ordinary 0 or 1 records ScalarChecked; neither result supplies derivation, signing or a live wallet key.
+        // (´cav:wdguide:custody-native-scalar-check´)
+        let result = unsafe { ec_seckey_verify(context, scalar) };
+        if result != 0 && result != 1 {
+            std::process::abort();
+        }
+        self.state.state = ContextState::ScalarChecked;
+        Ok(result == 1)
+    }
+
     #[expect(unsafe_code, reason = "owned preallocated context destruction")]
     fn destroy(mut self) {
-        if self.state.state != ContextState::Randomized {
+        if !matches!(
+            self.state.state,
+            ContextState::Randomized | ContextState::ScalarChecked
+        ) {
             std::process::abort();
         }
         self.state.state = ContextState::Destroying;
@@ -299,6 +318,53 @@ struct ReservationEnding {
     source: Option<Error>,
     accounts: Vec<CompletionAccount>,
     unconfirmed: bool,
+}
+
+enum ScalarAcquisition {
+    NotAttempted,
+    VerificationFailed(Error),
+    Acquired(FullScalar),
+    AcquisitionFailed(AcquisitionFailure),
+}
+
+// The batch drops first, so an unfinished context aborts before the scalar can fall back to Drop (´alg:wdguide:custody-native-scalar-check´).
+struct ScalarConstruction {
+    batch: ReservationBatch,
+    scalar: ScalarAcquisition,
+}
+
+struct ScalarConstructionEnding {
+    batch: ReservationEnding,
+    scalar_source: Option<Error>,
+    scalar_completion: Option<Completion>,
+    validity: Result<Option<bool>, Error>,
+}
+
+impl ScalarConstruction {
+    fn exercise(&mut self) -> Result<Option<bool>, Error> {
+        match &self.scalar {
+            ScalarAcquisition::Acquired(owner) => self.batch.exercise_contexts(Some(owner)),
+            _ => Ok(None),
+        }
+    }
+
+    fn complete(self, validity: Result<Option<bool>, Error>) -> ScalarConstructionEnding {
+        let batch = self.batch.complete();
+        let (scalar_source, scalar_completion) = match self.scalar {
+            ScalarAcquisition::NotAttempted => (None, None),
+            ScalarAcquisition::VerificationFailed(error) => (Some(error), None),
+            ScalarAcquisition::Acquired(owner) => (None, Some(owner.complete())),
+            ScalarAcquisition::AcquisitionFailed(owner) => {
+                (Some(owner.cause()), Some(owner.complete()))
+            }
+        };
+        ScalarConstructionEnding {
+            batch,
+            scalar_source,
+            scalar_completion,
+            validity,
+        }
+    }
 }
 
 impl ReservationBatch {
@@ -369,10 +435,14 @@ impl ReservationBatch {
         batch
     }
 
-    fn exercise_contexts(&mut self) -> Result<(), Error> {
+    fn exercise_contexts(&mut self, scalar: Option<&FullScalar>) -> Result<Option<bool>, Error> {
         if self.cause.is_some() {
-            return Ok(());
+            return Ok(None);
         }
+        if scalar.is_some() && self.workspaces.len() != 1 {
+            std::process::abort();
+        }
+        let mut validity = None;
         for entry in &mut self.workspaces {
             entry.context.require_fresh();
             let prepared = entry.owner.prepare()?;
@@ -386,7 +456,7 @@ impl ReservationBatch {
                 ContextFault::PanicAfterLive => panic!("context fault after live"),
                 ContextFault::ForgetAfterLive => {
                     std::mem::forget(session);
-                    return Ok(());
+                    return Ok(None);
                 }
                 ContextFault::PanicAfterRandomized | ContextFault::ForgetAfterRandomized => {}
             }
@@ -399,12 +469,28 @@ impl ReservationBatch {
                 ContextFault::PanicAfterRandomized => panic!("context fault after randomized"),
                 ContextFault::ForgetAfterRandomized => {
                     std::mem::forget(session);
-                    return Ok(());
+                    return Ok(None);
                 }
             }
+            let checked = match scalar {
+                Some(owner) => match session.verify_scalar(owner) {
+                    Ok(valid) => Some(valid),
+                    Err(error) => {
+                        session.destroy();
+                        return Err(error);
+                    }
+                },
+                None => None,
+            };
             session.destroy();
+            if let Some(valid) = checked {
+                validity = Some(valid);
+                if !valid {
+                    break;
+                }
+            }
         }
-        Ok(())
+        Ok(validity)
     }
 
     fn complete(self) -> ReservationEnding {
@@ -778,7 +864,7 @@ mod tests {
             println!("custody context entered: {case}");
             std::io::stdout().flush().unwrap();
             if case == "ordinary" {
-                assert!(batch.exercise_contexts().is_ok());
+                assert!(batch.exercise_contexts(None).is_ok());
                 assert!(
                     batch
                         .workspaces
@@ -801,7 +887,7 @@ mod tests {
                 }
                 println!("custody context completed: {case}");
             } else if case == "forget-after-live" || case == "forget-after-randomized" {
-                assert!(batch.exercise_contexts().is_ok());
+                assert!(batch.exercise_contexts(None).is_ok());
                 assert!(
                     batch.workspaces[0].context.state
                         == if case == "forget-after-live" {
@@ -815,7 +901,7 @@ mod tests {
                 let _ = batch.complete();
                 println!("custody context continued: {case}");
             } else {
-                let _ = batch.exercise_contexts();
+                let _ = batch.exercise_contexts(None);
                 println!("custody context continued: {case}");
             }
         })
@@ -972,6 +1058,76 @@ mod tests {
             "execution::tests::custody_native_context_forget_after_randomized",
             true,
         );
+    }
+
+    /// One protected construction scalar is checked before either owner completes.
+    /// (´verif:wdguide:custody-native-scalar-check´)
+    /// ´test:unit:custody-native-scalar-check´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "scalar-check native-call evidence is owed (verif:wdguide:custody-native-scalar-check)"]
+    fn custody_native_scalar_check() {
+        if std::env::var("CUSTODY_SCALAR_CASE").is_ok() {
+            let budget: usize = std::env::var("CUSTODY_SCALAR_BUDGET")
+                .unwrap()
+                .parse()
+                .unwrap();
+            OperationsProtection::for_credential().unwrap();
+            std::thread::spawn(move || {
+                let batch = ReservationBatch::acquire(0, 1, budget);
+                let scalar = if batch.cause.is_none() {
+                    match KeyProtection::verify(budget) {
+                        Ok(protection) => match FullScalar::generate(&protection) {
+                            Ok(owner) => ScalarAcquisition::Acquired(owner),
+                            Err(owner) => ScalarAcquisition::AcquisitionFailed(owner),
+                        },
+                        Err(error) => ScalarAcquisition::VerificationFailed(error),
+                    }
+                } else {
+                    ScalarAcquisition::NotAttempted
+                };
+                let mut construction = ScalarConstruction { batch, scalar };
+                let validity = construction.exercise();
+                let ending = construction.complete(validity);
+                assert!(ending.batch.cause.is_none());
+                assert_eq!(ending.batch.source, None);
+                assert!(!ending.batch.unconfirmed);
+                assert_eq!(ending.batch.accounts.len(), 1);
+                assert_eq!(ending.batch.accounts[0].slot, 0);
+                assert_eq!(
+                    ending.batch.accounts[0].completion,
+                    Completion::Erased {
+                        unlock: Release::Confirmed,
+                        unmap: Release::Confirmed,
+                    }
+                );
+                assert_eq!(ending.scalar_source, None);
+                assert_eq!(
+                    ending.scalar_completion,
+                    Some(Completion::Erased {
+                        unlock: Release::Confirmed,
+                        unmap: Release::Confirmed,
+                    })
+                );
+                assert_eq!(ending.validity, Ok(Some(true)));
+                println!("custody scalar case finished: ordinary");
+            })
+            .join()
+            .unwrap();
+            return;
+        }
+        let output = labelled_child(
+            "execution::tests::custody_native_scalar_check",
+            "CUSTODY_SCALAR_CASE",
+            "ordinary",
+            "CUSTODY_SCALAR_BUDGET",
+            two_page_budget(),
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(has_marker(
+            &output,
+            "custody scalar case finished: ordinary"
+        ));
     }
 
     /// Supplied reports test the closed completion translation without simulating erasure.
