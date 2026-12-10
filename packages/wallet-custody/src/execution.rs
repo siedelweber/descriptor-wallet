@@ -800,8 +800,16 @@ mod tests {
                     );
                 }
                 println!("custody context completed: {case}");
-            } else if case == "forget-after-live" {
+            } else if case == "forget-after-live" || case == "forget-after-randomized" {
                 assert!(batch.exercise_contexts().is_ok());
+                assert!(
+                    batch.workspaces[0].context.state
+                        == if case == "forget-after-live" {
+                            ContextState::Live
+                        } else {
+                            ContextState::Randomized
+                        }
+                );
                 println!("custody context completion attempted: {case}");
                 std::io::stdout().flush().unwrap();
                 let _ = batch.complete();
@@ -834,21 +842,23 @@ mod tests {
             .any(|line| line == marker)
     }
 
-    /// Two real reserved entries create and destroy in sequence before explicit completion.
-    /// (´verif:wdguide:custody-native-context-pair´)
-    /// ´test:unit:custody-native-context-pair´
+    /// Two real reserved entries create, randomize and destroy in sequence before completion.
+    /// (´verif:wdguide:custody-native-randomize´)
+    /// ´test:unit:custody-native-context-randomize´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    // (´verif:wdguide:custody-native-randomize´)
-    #[ignore = "randomization call evidence must stand before this test executes"]
-    fn custody_native_context_pair() {
+    fn custody_native_context_randomize() {
         if context_child("ordinary") {
             return;
         }
-        let output = context_output("ordinary", "execution::tests::custody_native_context_pair");
+        let output = context_output(
+            "ordinary",
+            "execution::tests::custody_native_context_randomize",
+        );
         assert!(output.status.success(), "{output:?}");
         assert!(has_marker(&output, "custody context entered: ordinary"));
         assert!(has_marker(&output, "custody context completed: ordinary"));
+        println!("custody context ordinary observed: entered, completed, exit 0");
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -858,9 +868,13 @@ mod tests {
         let output = context_output(case, test);
         assert_eq!(output.status.signal(), Some(6), "{case}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if case == "panic-after-live" {
+        if case == "panic-after-live" || case == "panic-after-randomized" {
             assert!(
-                stderr.contains("context fault after live"),
+                stderr.contains(if case == "panic-after-live" {
+                    "context fault after live"
+                } else {
+                    "context fault after randomized"
+                }),
                 "{case}: {stderr}"
             );
         }
@@ -891,6 +905,9 @@ mod tests {
             &output,
             &format!("custody context continued: {case}")
         ));
+        println!(
+            "custody context abort observed: {case}, signal 6, completion attempted {attempted}, stderr {stderr:?}"
+        );
     }
 
     /// A panic after Live aborts before the workspace can complete.
@@ -898,8 +915,6 @@ mod tests {
     /// ´test:unit:custody-native-context-panic-after-live´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    // (´verif:wdguide:custody-native-randomize´)
-    #[ignore = "randomization call evidence must stand before this test executes"]
     fn custody_native_context_panic_after_live() {
         if context_child("panic-after-live") {
             return;
@@ -916,8 +931,6 @@ mod tests {
     /// ´test:unit:custody-native-context-forget-after-live´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    // (´verif:wdguide:custody-native-randomize´)
-    #[ignore = "randomization call evidence must stand before this test executes"]
     fn custody_native_context_forget_after_live() {
         if context_child("forget-after-live") {
             return;
@@ -925,6 +938,38 @@ mod tests {
         assert_context_abort(
             "forget-after-live",
             "execution::tests::custody_native_context_forget_after_live",
+            true,
+        );
+    }
+
+    /// A panic after Randomized aborts before the workspace can complete.
+    /// (´verif:wdguide:custody-native-randomize´)
+    /// ´test:unit:custody-native-context-panic-after-randomized´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_context_panic_after_randomized() {
+        if context_child("panic-after-randomized") {
+            return;
+        }
+        assert_context_abort(
+            "panic-after-randomized",
+            "execution::tests::custody_native_context_panic_after_randomized",
+            false,
+        );
+    }
+
+    /// A forgotten Randomized session aborts when batch completion checks its state.
+    /// (´verif:wdguide:custody-native-randomize´)
+    /// ´test:unit:custody-native-context-forget-after-randomized´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_context_forget_after_randomized() {
+        if context_child("forget-after-randomized") {
+            return;
+        }
+        assert_context_abort(
+            "forget-after-randomized",
+            "execution::tests::custody_native_context_forget_after_randomized",
             true,
         );
     }
