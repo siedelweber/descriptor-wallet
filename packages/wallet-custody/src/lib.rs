@@ -106,6 +106,24 @@
 //!     let _ = loan;
 //! }
 //! ```
+//!
+//! The randomization loans cannot overlap or be consumed twice
+//! (´verif:wdguide:custody-native-randomize-site´).
+//!
+//! ```compile_fail,E0499
+//! use wallet_secret_memory::wallet_key::NativeContext;
+//! fn overlap(handle: &mut NativeContext<'_>) {
+//!     let first = handle.in_out();
+//!     let second = handle.in_out();
+//!     let _ = (first, second);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0382
+//! use wallet_secret_memory::wallet_key::ContextSeedIn;
+//! fn consume(_: ContextSeedIn<'_>) {}
+//! fn twice(seed: ContextSeedIn<'_>) { consume(seed); consume(seed); }
+//! ```
 
 #[allow(
     dead_code,

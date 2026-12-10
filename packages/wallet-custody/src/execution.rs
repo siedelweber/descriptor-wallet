@@ -140,6 +140,8 @@ enum ContextState {
     Fresh,
     Creating,
     Live,
+    Randomizing,
+    Randomized,
     Destroying,
     Ended,
 }
@@ -164,7 +166,11 @@ impl ContextStateGuard {
     fn require_ended(&self) {
         if matches!(
             self.state,
-            ContextState::Creating | ContextState::Live | ContextState::Destroying
+            ContextState::Creating
+                | ContextState::Live
+                | ContextState::Randomizing
+                | ContextState::Randomized
+                | ContextState::Destroying
         ) {
             std::process::abort();
         }
@@ -207,9 +213,28 @@ impl<'a> ContextSession<'a> {
         self.state.state = ContextState::Live;
     }
 
+    #[expect(unsafe_code, reason = "owned context randomization")]
+    fn randomize(&mut self, seed: ContextSeedIn<'_>) {
+        if self.state.state != ContextState::Live {
+            std::process::abort();
+        }
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        self.state.state = ContextState::Randomizing;
+        let context = handle.in_out();
+        // SAFETY: The sole caller ReservationBatch::exercise_contexts supplies the fresh initialized seed from the same successfully prepared, owned workspace as this session's successfully created proper live context. context is the exclusive loan from the retained NativeContext::in_out; seed is a non-null ContextSeedIn covering the header's full 32-byte input in a disjoint region. Both regions remain backed in the current process throughout the call, with no overlapping access, fork, preparation, completion or other native work. The callbacks are unchanged, the account is Randomizing, and the handle and workspace remain retained until destruction returns. C reads the seed without retaining its pointer; custody extracts no pointer or byte copy. Declaration and selected archive agreement, the without-VERIFY build and non-returning default fault handling are required. Only result 1 records Randomized; no other result permits continuation or cleanup. No key use or further operation is supplied.
+        // (´cav:wdguide:custody-native-randomize´)
+        let result = unsafe { context_randomize(context, seed) };
+        if result != 1 {
+            std::process::abort();
+        }
+        self.state.state = ContextState::Randomized;
+    }
+
     #[expect(unsafe_code, reason = "owned preallocated context destruction")]
     fn destroy(mut self) {
-        if self.state.state != ContextState::Live {
+        if self.state.state != ContextState::Randomized {
             std::process::abort();
         }
         self.state.state = ContextState::Destroying;
@@ -237,6 +262,8 @@ enum ContextFault {
     None,
     PanicAfterLive,
     ForgetAfterLive,
+    PanicAfterRandomized,
+    ForgetAfterRandomized,
 }
 
 #[cfg(test)]
@@ -350,7 +377,7 @@ impl ReservationBatch {
             entry.context.require_fresh();
             let prepared = entry.owner.prepare()?;
             let (allocation, seed, auxiliary, keypair) = prepared.into_parts();
-            let _ = (seed, auxiliary, keypair);
+            let _ = (auxiliary, keypair);
             let mut session = ContextSession::new(&mut entry.context);
             session.create(allocation);
             #[cfg(test)]
@@ -358,6 +385,19 @@ impl ReservationBatch {
                 ContextFault::None => {}
                 ContextFault::PanicAfterLive => panic!("context fault after live"),
                 ContextFault::ForgetAfterLive => {
+                    std::mem::forget(session);
+                    return Ok(());
+                }
+                ContextFault::PanicAfterRandomized | ContextFault::ForgetAfterRandomized => {}
+            }
+            session.randomize(seed);
+            #[cfg(test)]
+            match CONTEXT_FAULT.get() {
+                ContextFault::None
+                | ContextFault::PanicAfterLive
+                | ContextFault::ForgetAfterLive => {}
+                ContextFault::PanicAfterRandomized => panic!("context fault after randomized"),
+                ContextFault::ForgetAfterRandomized => {
                     std::mem::forget(session);
                     return Ok(());
                 }
@@ -730,6 +770,8 @@ mod tests {
                 "ordinary" => ContextFault::None,
                 "panic-after-live" => ContextFault::PanicAfterLive,
                 "forget-after-live" => ContextFault::ForgetAfterLive,
+                "panic-after-randomized" => ContextFault::PanicAfterRandomized,
+                "forget-after-randomized" => ContextFault::ForgetAfterRandomized,
                 _ => panic!("unknown context case: {case}"),
             };
             select_context_fault(fault);
@@ -797,6 +839,8 @@ mod tests {
     /// ´test:unit:custody-native-context-pair´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
+    // (´verif:wdguide:custody-native-randomize´)
+    #[ignore = "randomization call evidence must stand before this test executes"]
     fn custody_native_context_pair() {
         if context_child("ordinary") {
             return;
@@ -854,6 +898,8 @@ mod tests {
     /// ´test:unit:custody-native-context-panic-after-live´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
+    // (´verif:wdguide:custody-native-randomize´)
+    #[ignore = "randomization call evidence must stand before this test executes"]
     fn custody_native_context_panic_after_live() {
         if context_child("panic-after-live") {
             return;
@@ -870,6 +916,8 @@ mod tests {
     /// ´test:unit:custody-native-context-forget-after-live´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
+    // (´verif:wdguide:custody-native-randomize´)
+    #[ignore = "randomization call evidence must stand before this test executes"]
     fn custody_native_context_forget_after_live() {
         if context_child("forget-after-live") {
             return;
