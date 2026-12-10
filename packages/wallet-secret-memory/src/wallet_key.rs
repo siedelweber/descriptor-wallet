@@ -1173,6 +1173,49 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::net::UnixStream;
 
+    // Transparent loans retain the declared pointer's size and alignment.
+    // (´tab:wdguide:custody-native-representation-plan´)
+    const _: () = {
+        macro_rules! same_layout {
+            ($loan:ty, $pointer:ty) => {
+                assert!(size_of::<$loan>() == size_of::<$pointer>());
+                assert!(align_of::<$loan>() == align_of::<$pointer>());
+            };
+        }
+        same_layout!(ContextAllocation<'static>, NonNull<c_void>);
+        same_layout!(ContextSeedIn<'static>, *const c_uchar);
+        same_layout!(EcdsaAdditionalIn<'static>, *const c_void);
+        same_layout!(Bip340AuxIn<'static>, *const c_uchar);
+        same_layout!(KeypairOut<'static>, *mut Keypair);
+        same_layout!(KeypairIn<'static>, *const Keypair);
+        same_layout!(NativeContext<'static>, NonNull<Context>);
+        same_layout!(ContextIn<'static>, *const Context);
+        same_layout!(ContextInOut<'static>, NonNull<Context>);
+        same_layout!(ScalarIn<'static>, *const c_uchar);
+    };
+
+    /// Report private realization geometry without constructing a native value.
+    /// (´verif:wdguide:custody-native-representation´)
+    /// ´test:unit:wallet-native-geometry´
+    #[test]
+    fn wallet_native_geometry() {
+        macro_rules! report {
+            ($name:literal, $kind:ty) => {
+                println!(
+                    "geometry.memory.{}.size={} align={}",
+                    $name,
+                    size_of::<$kind>(),
+                    align_of::<$kind>()
+                );
+            };
+        }
+        report!("Context", Context);
+        report!("Keypair", Keypair);
+        report!("NativeAlignedUnit", NativeAlignedUnit);
+        report!("NativeContextSeed", NativeContextSeed);
+        report!("NativeSigningAux", NativeSigningAux);
+    }
+
     fn protection() -> KeyProtection {
         establish_wallet_test(65_536).unwrap();
         KeyProtection::verify(65_536).unwrap()
@@ -1497,6 +1540,15 @@ mod tests {
         assert_eq!(native.seed_offset, 320);
         assert_eq!(native.auxiliary_offset, 352);
         assert_eq!(native.total, 384);
+        println!(
+            "accounting.memory.context_extent={} keypair_offset={} seed_offset={} auxiliary_offset={} total={} page_charge={}",
+            native.context_extent,
+            native.keypair_offset,
+            native.seed_offset,
+            native.auxiliary_offset,
+            native.total,
+            native.page_charge(4096).unwrap()
+        );
         assert_eq!(native.page_charge(4096), Ok(4096));
         assert!(native.aligned(4096));
         assert!(matches!(
@@ -1637,6 +1689,13 @@ mod tests {
                     assert_eq!(
                         keypair.pointer.as_ptr() as usize - context.pointer.as_ptr() as usize,
                         layout.accounting.keypair_offset
+                    );
+                    println!(
+                        "mapping.memory.context_alignment={} keypair_offset={} seed_offset={} auxiliary_offset={}",
+                        context.pointer.as_ptr() as usize % align_of::<NativeAlignedUnit>(),
+                        layout.accounting.keypair_offset,
+                        layout.accounting.seed_offset,
+                        layout.accounting.auxiliary_offset
                     );
                     let _ = keypair.output();
                     let _ = keypair.input();

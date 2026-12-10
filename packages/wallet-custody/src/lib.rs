@@ -107,7 +107,7 @@
 //! }
 //! ```
 
-#[expect(
+#[allow(
     dead_code,
     reason = "The closed custody executor is not implemented and the admitted native declarations are not yet called"
 )]

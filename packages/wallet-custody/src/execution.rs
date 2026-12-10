@@ -104,6 +104,9 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+#[cfg(test)]
+mod representation;
+
 pub(crate) enum ScalarOwnerRef<'a> {
     Full(&'a mut FullScalar),
     XOnly(&'a mut XOnlyScalar),
