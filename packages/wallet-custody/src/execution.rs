@@ -131,7 +131,122 @@ enum ReservationCause {
 
 struct WorkspaceEntry {
     slot: usize,
+    context: ContextStateGuard,
     owner: WalletWorkspace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextState {
+    Fresh,
+    Creating,
+    Live,
+    Destroying,
+    Ended,
+}
+
+struct ContextStateGuard {
+    state: ContextState,
+}
+
+impl ContextStateGuard {
+    fn new() -> Self {
+        Self {
+            state: ContextState::Fresh,
+        }
+    }
+
+    fn require_fresh(&self) {
+        if self.state != ContextState::Fresh {
+            std::process::abort();
+        }
+    }
+
+    fn require_ended(&self) {
+        if matches!(
+            self.state,
+            ContextState::Creating | ContextState::Live | ContextState::Destroying
+        ) {
+            std::process::abort();
+        }
+    }
+}
+
+impl Drop for ContextStateGuard {
+    fn drop(&mut self) {
+        self.require_ended();
+    }
+}
+
+struct ContextSession<'a> {
+    context: Option<NativeContext<'a>>,
+    state: &'a mut ContextStateGuard,
+}
+
+impl<'a> ContextSession<'a> {
+    fn new(state: &'a mut ContextStateGuard) -> Self {
+        if state.state != ContextState::Fresh {
+            std::process::abort();
+        }
+        Self {
+            context: None,
+            state,
+        }
+    }
+
+    #[expect(unsafe_code, reason = "owned preallocated context creation")]
+    fn create(&mut self, allocation: ContextAllocation<'a>) {
+        if self.state.state != ContextState::Fresh || self.context.is_some() {
+            std::process::abort();
+        }
+        self.state.state = ContextState::Creating;
+        let flags = secp256k1_sys::SECP256K1_START_NONE;
+        // SAFETY: The fixed flags are the binding's NONE value used by the actual query for this allocation. The sole caller ReservationBatch::exercise_contexts supplied ContextAllocation from a successfully prepared, owned WalletWorkspace with live writable contiguous backing of sufficient extent and alignment. The context extent is exclusively lent, with no overlapping access, fork or invalidation. The retained workspace account and armed ContextSession guard withhold reuse and completion from creation entry until destruction of the returned handle returns. Declaration and selected archive agreement, ordinary initialization and non-returning default fault handling are required; with valid flags and backing the returned pointer is non-null. No null fallback or other context operation is supplied.
+        // (´cav:wdguide:custody-native-context-create´)
+        let context = unsafe { context_preallocated_create(allocation, flags) };
+        self.context = Some(context);
+        self.state.state = ContextState::Live;
+    }
+
+    #[expect(unsafe_code, reason = "owned preallocated context destruction")]
+    fn destroy(mut self) {
+        if self.state.state != ContextState::Live {
+            std::process::abort();
+        }
+        self.state.state = ContextState::Destroying;
+        let Some(context) = self.context.take() else {
+            std::process::abort();
+        };
+        // SAFETY: This consumes the sole NativeContext returned by this session's successful preallocated creation, with unchanged callbacks and live retained backing in the current process. The sole caller ReservationBatch::exercise_contexts has ended all other loans and native work; there is no conflicting access, fork or invalidation. The retained account is Destroying and prevents reuse, erasure or release until this call returns. The context is proper, not static, cloned, already destroyed or allocated by another constructor. Declaration and selected archive agreement and non-returning default fault handling are required. Only ordinary return records Ended; no retry or cleanup claim follows a callback, panic or non-return.
+        // (´cav:wdguide:custody-native-context-destroy´)
+        unsafe { context_preallocated_destroy(context) };
+        self.state.state = ContextState::Ended;
+    }
+}
+
+impl Drop for ContextSession<'_> {
+    fn drop(&mut self) {
+        if self.state.state != ContextState::Ended {
+            std::process::abort();
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum ContextFault {
+    None,
+    PanicAfterLive,
+    ForgetAfterLive,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONTEXT_FAULT: std::cell::Cell<ContextFault> = const { std::cell::Cell::new(ContextFault::None) };
+}
+
+#[cfg(test)]
+fn select_context_fault(fault: ContextFault) {
+    CONTEXT_FAULT.set(fault);
 }
 
 struct FailedEntry {
@@ -210,7 +325,11 @@ impl ReservationBatch {
         };
         for slot in 0..count {
             match WalletWorkspace::acquire(&protection, &layout) {
-                Ok(owner) => batch.workspaces.push(WorkspaceEntry { slot, owner }),
+                Ok(owner) => batch.workspaces.push(WorkspaceEntry {
+                    slot,
+                    context: ContextStateGuard::new(),
+                    owner,
+                }),
                 Err(owner) => {
                     let error = owner.cause();
                     batch.cause = Some(ReservationCause::from_acquisition(error));
@@ -223,6 +342,31 @@ impl ReservationBatch {
         batch
     }
 
+    fn exercise_contexts(&mut self) -> Result<(), Error> {
+        if self.cause.is_some() {
+            return Ok(());
+        }
+        for entry in &mut self.workspaces {
+            entry.context.require_fresh();
+            let prepared = entry.owner.prepare()?;
+            let (allocation, seed, auxiliary, keypair) = prepared.into_parts();
+            let _ = (seed, auxiliary, keypair);
+            let mut session = ContextSession::new(&mut entry.context);
+            session.create(allocation);
+            #[cfg(test)]
+            match CONTEXT_FAULT.get() {
+                ContextFault::None => {}
+                ContextFault::PanicAfterLive => panic!("context fault after live"),
+                ContextFault::ForgetAfterLive => {
+                    std::mem::forget(session);
+                    return Ok(());
+                }
+            }
+            session.destroy();
+        }
+        Ok(())
+    }
+
     fn complete(self) -> ReservationEnding {
         let mut ending = ReservationEnding {
             cause: self.cause,
@@ -231,6 +375,7 @@ impl ReservationBatch {
             unconfirmed: false,
         };
         for entry in self.workspaces {
+            entry.context.require_ended();
             ending.record(entry.slot, entry.owner.complete());
         }
         if let Some(entry) = self.failed {

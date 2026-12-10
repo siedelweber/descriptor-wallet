@@ -179,3 +179,19 @@ label = "cav:wdguide:custody-native-query"
 admission = "dec:wdguide:custody-native-query-site-admission"
 expression = " context_preallocated_size(secp256k1_sys::SECP256K1_START_NONE) "
 safety = "This calls only the admitted context-size declaration with the binding's fixed NONE flag, which corresponds to the header's SECP256K1_CONTEXT_NONE, and relies on the declaration's agreement with the linked archive. It receives no pointer or secret, writes no caller buffer, reads no static and creates no native context lifetime. With this flag the selected implementation takes neither flag-error branch, so no callback runs. A Rust panic from the binding's extern C callback cannot unwind into C: it aborts at that boundary under panic=unwind or directly under panic=abort. The sole production caller native_layout passes the result directly to NativeLayout::from_preallocated_size; zero or a layout disagreement is a definition defect, never a substitute size. (´cav:wdguide:custody-native-query´)"
+
+[[sites]]
+path = "packages/wallet-custody/src/execution.rs"
+item = "execution::ContextSession::create"
+label = "cav:wdguide:custody-native-context-create"
+admission = "dec:wdguide:custody-native-context-create-site-admission"
+expression = " context_preallocated_create(allocation, flags) "
+safety = "The fixed flags are the binding's NONE value used by the actual query for this allocation. The sole caller ReservationBatch::exercise_contexts supplied ContextAllocation from a successfully prepared, owned WalletWorkspace with live writable contiguous backing of sufficient extent and alignment. The context extent is exclusively lent, with no overlapping access, fork or invalidation. The retained workspace account and armed ContextSession guard withhold reuse and completion from creation entry until destruction of the returned handle returns. Declaration and selected archive agreement, ordinary initialization and non-returning default fault handling are required; with valid flags and backing the returned pointer is non-null. No null fallback or other context operation is supplied. (´cav:wdguide:custody-native-context-create´)"
+
+[[sites]]
+path = "packages/wallet-custody/src/execution.rs"
+item = "execution::ContextSession::destroy"
+label = "cav:wdguide:custody-native-context-destroy"
+admission = "dec:wdguide:custody-native-context-destroy-site-admission"
+expression = " context_preallocated_destroy(context) "
+safety = "This consumes the sole NativeContext returned by this session's successful preallocated creation, with unchanged callbacks and live retained backing in the current process. The sole caller ReservationBatch::exercise_contexts has ended all other loans and native work; there is no conflicting access, fork or invalidation. The retained account is Destroying and prevents reuse, erasure or release until this call returns. The context is proper, not static, cloned, already destroyed or allocated by another constructor. Declaration and selected archive agreement and non-returning default fault handling are required. Only ordinary return records Ended; no retry or cleanup claim follows a callback, panic or non-return. (´cav:wdguide:custody-native-context-destroy´)"

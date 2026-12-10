@@ -132,6 +132,24 @@
 //!     let _ = handle.input();
 //! }
 //! ```
+//! ```compile_fail,E0505
+//! use wallet_secret_memory::wallet_key::{ContextAllocation, NativeContext, WalletWorkspace};
+//! fn finish(mut workspace: WalletWorkspace, create: impl for<'b> FnOnce(ContextAllocation<'b>) -> NativeContext<'b>) {
+//!     let (allocation, _, _, _) = workspace.prepare().unwrap().into_parts();
+//!     let handle = create(allocation);
+//!     let _ = workspace.complete();
+//!     let _ = handle;
+//! }
+//! ```
+//! ```compile_fail,E0382
+//! use wallet_secret_memory::wallet_key::NativeContext;
+//! fn consume(_: NativeContext<'_>) {}
+//! fn twice(handle: NativeContext<'_>) { consume(handle); consume(handle); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::NativeContext;
+//! fn transfer(handle: NativeContext<'static>) { std::thread::spawn(move || drop(handle)); }
+//! ```
 //!
 //! The bridge accepts only its sealed socket halves and keeps both loans on
 //! the wallet thread. (´verif:wdguide:memory-transfer´)
