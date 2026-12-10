@@ -1,5 +1,5 @@
 use core::ffi::{c_int, c_uchar, c_uint};
-use std::future::Future;
+use std::{alloc::Layout, future::Future};
 
 use secp256k1_sys::{NonceFn, PublicKey, Signature, XOnlyPublicKey};
 use wallet_descriptor_types::{Descriptor, KeyType};
@@ -7,9 +7,10 @@ use wallet_secret_memory::{
     Error,
     socket::{SocketReadHalf, SocketWriteHalf},
     wallet_key::{
-        Bip340AuxIn, ContextAllocation, ContextIn, ContextInOut, ContextSeedIn, EcdsaAdditionalIn,
-        FullScalar, KeypairIn, KeypairOut, NativeContext, NativeLayout, ScalarIn, ScalarInbound,
-        ScalarOutbound, TransferReport, XOnlyScalar,
+        AcquisitionFailure, Bip340AuxIn, Completion, ContextAllocation, ContextIn, ContextInOut,
+        ContextSeedIn, EcdsaAdditionalIn, FullScalar, KeyProtection, KeypairIn, KeypairOut,
+        NativeContext, NativeLayout, Release, ScalarIn, ScalarInbound, ScalarOutbound,
+        TransferReport, WalletWorkspace, XOnlyScalar,
     },
 };
 
@@ -121,6 +122,158 @@ fn native_layout() -> Result<NativeLayout, Error> {
     NativeLayout::from_preallocated_size(native_context_size())
 }
 
+enum ReservationCause {
+    Configuration,
+    Allowance,
+    Protection,
+    Defect(Error),
+}
+
+struct WorkspaceEntry {
+    slot: usize,
+    owner: WalletWorkspace,
+}
+
+struct FailedEntry {
+    slot: usize,
+    owner: AcquisitionFailure,
+}
+
+struct CompletionAccount {
+    slot: usize,
+    completion: Completion,
+}
+
+struct ReservationBatch {
+    workspaces: Vec<WorkspaceEntry>,
+    failed: Option<FailedEntry>,
+    accounts: Vec<CompletionAccount>,
+    cause: Option<ReservationCause>,
+    source: Option<Error>,
+}
+
+struct ReservationEnding {
+    cause: Option<ReservationCause>,
+    source: Option<Error>,
+    accounts: Vec<CompletionAccount>,
+    unconfirmed: bool,
+}
+
+impl ReservationBatch {
+    // Reserve room for every attempted owner and ending before touching protected memory (´alg:wdguide:custody-native-reservation´).
+    fn acquire(signing_request_slots: u32, durable_operation_slots: u32, budget: usize) -> Self {
+        let mut batch = Self {
+            workspaces: Vec::new(),
+            failed: None,
+            accounts: Vec::new(),
+            cause: None,
+            source: None,
+        };
+        if durable_operation_slots == 0 {
+            batch.cause = Some(ReservationCause::Configuration);
+            return batch;
+        }
+        let count = signing_request_slots
+            .checked_add(1)
+            .and_then(|count| usize::try_from(count).ok());
+        let Some(count) = count else {
+            batch.cause = Some(ReservationCause::Configuration);
+            return batch;
+        };
+        if Layout::array::<WorkspaceEntry>(count).is_err()
+            || Layout::array::<CompletionAccount>(count).is_err()
+        {
+            batch.cause = Some(ReservationCause::Configuration);
+            return batch;
+        }
+        if batch.workspaces.try_reserve_exact(count).is_err()
+            || batch.accounts.try_reserve_exact(count).is_err()
+        {
+            batch.cause = Some(ReservationCause::Allowance);
+            return batch;
+        }
+        let protection = match KeyProtection::verify(budget) {
+            Ok(protection) => protection,
+            Err(error) => {
+                batch.cause = Some(ReservationCause::from_verification(error));
+                batch.source = Some(error);
+                return batch;
+            }
+        };
+        let layout = match native_layout() {
+            Ok(layout) => layout,
+            Err(error) => {
+                batch.cause = Some(ReservationCause::Defect(error));
+                batch.source = Some(error);
+                return batch;
+            }
+        };
+        for slot in 0..count {
+            match WalletWorkspace::acquire(&protection, &layout) {
+                Ok(owner) => batch.workspaces.push(WorkspaceEntry { slot, owner }),
+                Err(owner) => {
+                    let error = owner.cause();
+                    batch.cause = Some(ReservationCause::from_acquisition(error));
+                    batch.source = Some(error);
+                    batch.failed = Some(FailedEntry { slot, owner });
+                    break;
+                }
+            }
+        }
+        batch
+    }
+
+    fn complete(self) -> ReservationEnding {
+        let mut ending = ReservationEnding {
+            cause: self.cause,
+            source: self.source,
+            accounts: self.accounts,
+            unconfirmed: false,
+        };
+        for entry in self.workspaces {
+            ending.record(entry.slot, entry.owner.complete());
+        }
+        if let Some(entry) = self.failed {
+            ending.record(entry.slot, entry.owner.complete());
+        }
+        ending
+    }
+}
+
+impl ReservationEnding {
+    fn record(&mut self, slot: usize, completion: Completion) {
+        self.unconfirmed |= completion_unconfirmed(completion);
+        self.accounts.push(CompletionAccount { slot, completion });
+    }
+}
+
+impl ReservationCause {
+    fn from_verification(error: Error) -> Self {
+        match error {
+            Error::Size | Error::Entropy => Self::Defect(error),
+            _ => Self::Protection,
+        }
+    }
+
+    fn from_acquisition(error: Error) -> Self {
+        match error {
+            Error::Budget => Self::Allowance,
+            Error::Size | Error::Entropy => Self::Defect(error),
+            _ => Self::Protection,
+        }
+    }
+}
+
+fn completion_unconfirmed(completion: Completion) -> bool {
+    match completion {
+        Completion::NoResources => false,
+        Completion::OwnershipRefused => true,
+        Completion::Erased { unlock, unmap } => {
+            unlock == Release::Unconfirmed || unmap == Release::Unconfirmed
+        }
+    }
+}
+
 pub(crate) enum ScalarOwnerRef<'a> {
     Full(&'a mut FullScalar),
     XOnly(&'a mut XOnlyScalar),
@@ -230,6 +383,8 @@ mod representation;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use wallet_secret_memory::credential::OperationsProtection;
 
     /// Accept the actual fixed-flag query through the private checked layout.
     /// (´verif:wdguide:custody-native-query´)
@@ -237,5 +392,229 @@ mod tests {
     #[test]
     fn custody_native_query() {
         assert_eq!(native_layout().err(), None);
+    }
+
+    /// Real protected reservations keep every owner and its original refusal.
+    /// (´verif:wdguide:custody-native-reservation´)
+    /// ´test:unit:custody-native-reservation-cases´
+    #[test]
+    fn custody_native_reservation_cases() {
+        const CASES: &[&str] = &[
+            "serial",
+            "signing",
+            "exhausted",
+            "zero-durable",
+            "overflow",
+            "missing-budget",
+            "different-budget",
+        ];
+        if let Ok(case) = std::env::var("CUSTODY_RESERVATION_CASE") {
+            let budget: usize = std::env::var("CUSTODY_RESERVATION_BUDGET")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let marker = format!("custody reservation case finished: {case}");
+            if case != "missing-budget" {
+                OperationsProtection::for_credential().unwrap();
+            }
+            std::thread::spawn(move || run_reservation_case(&case, budget))
+                .join()
+                .unwrap();
+            println!("{marker}");
+            return;
+        }
+        let output = Command::new("python3")
+            .args(["-c", "import os; print(os.sysconf('SC_PAGESIZE'))"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let page: usize = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let budget = page.checked_mul(2).unwrap();
+        for case in CASES {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "execution::tests::custody_native_reservation_cases",
+                    "--nocapture",
+                ])
+                .env("CUSTODY_RESERVATION_CASE", case)
+                .env("CUSTODY_RESERVATION_BUDGET", budget.to_string())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{case}: {output:?}");
+            let marker = format!("custody reservation case finished: {case}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == marker),
+                "{case}: missing child marker: {output:?}"
+            );
+        }
+    }
+
+    fn run_reservation_case(case: &str, budget: usize) {
+        let (signing, durable, supplied_budget) = match case {
+            "serial" => (0, 1, budget),
+            "signing" => (1, 1, budget),
+            "exhausted" => (2, 1, budget),
+            "zero-durable" => (0, 0, 0),
+            "overflow" => (u32::MAX, 1, 0),
+            "missing-budget" => (0, 1, budget),
+            "different-budget" => (0, 1, budget + 1),
+            _ => panic!("unknown reservation case: {case}"),
+        };
+        let batch = ReservationBatch::acquire(signing, durable, supplied_budget);
+        match case {
+            "serial" => {
+                assert!(batch.cause.is_none());
+                assert_eq!(batch.workspaces.len(), 1);
+                assert!(batch.failed.is_none());
+            }
+            "signing" => {
+                assert!(batch.cause.is_none());
+                assert_eq!(batch.workspaces.len(), 2);
+                assert!(batch.failed.is_none());
+            }
+            "exhausted" => {
+                assert!(matches!(batch.cause, Some(ReservationCause::Allowance)));
+                assert_eq!(batch.workspaces.len(), 2);
+                assert_eq!(batch.failed.as_ref().map(|entry| entry.slot), Some(2));
+                assert_eq!(
+                    batch.failed.as_ref().map(|entry| entry.owner.cause()),
+                    Some(Error::Budget)
+                );
+            }
+            "zero-durable" | "overflow" => {
+                assert!(matches!(batch.cause, Some(ReservationCause::Configuration)));
+                assert!(batch.workspaces.is_empty());
+                assert!(batch.failed.is_none());
+            }
+            "missing-budget" | "different-budget" => {
+                assert!(matches!(batch.cause, Some(ReservationCause::Protection)));
+                assert!(batch.workspaces.is_empty());
+                assert!(batch.failed.is_none());
+            }
+            _ => unreachable!(),
+        }
+        let ending = batch.complete();
+        assert!(!ending.unconfirmed);
+        match case {
+            "serial" | "signing" => {
+                assert!(ending.cause.is_none());
+                assert_eq!(ending.source, None);
+            }
+            "exhausted" => {
+                assert!(matches!(ending.cause, Some(ReservationCause::Allowance)));
+                assert_eq!(ending.source, Some(Error::Budget));
+            }
+            "zero-durable" | "overflow" => {
+                assert!(matches!(
+                    ending.cause,
+                    Some(ReservationCause::Configuration)
+                ));
+                assert_eq!(ending.source, None);
+            }
+            "missing-budget" | "different-budget" => {
+                assert!(matches!(ending.cause, Some(ReservationCause::Protection)));
+                assert_eq!(ending.source, Some(Error::Budget));
+            }
+            _ => unreachable!(),
+        }
+        let expected = match case {
+            "serial" => 1,
+            "signing" => 2,
+            "exhausted" => 3,
+            _ => 0,
+        };
+        assert_eq!(ending.accounts.len(), expected);
+        for (index, account) in ending.accounts.iter().enumerate() {
+            assert_eq!(account.slot, index);
+            assert_eq!(
+                account.completion,
+                if case == "exhausted" && index == 2 {
+                    Completion::NoResources
+                } else {
+                    Completion::Erased {
+                        unlock: Release::Confirmed,
+                        unmap: Release::Confirmed,
+                    }
+                }
+            );
+        }
+    }
+
+    /// Supplied reports test the closed completion translation without simulating erasure.
+    /// (´verif:wdguide:custody-native-reservation-failures´)
+    /// ´test:unit:custody-native-reservation-endings´
+    #[test]
+    fn custody_native_reservation_endings() {
+        assert!(!completion_unconfirmed(Completion::NoResources));
+        assert!(completion_unconfirmed(Completion::OwnershipRefused));
+        for unlock in [Release::Confirmed, Release::Unconfirmed] {
+            for unmap in [Release::Confirmed, Release::Unconfirmed] {
+                assert_eq!(
+                    completion_unconfirmed(Completion::Erased { unlock, unmap }),
+                    unlock == Release::Unconfirmed || unmap == Release::Unconfirmed
+                );
+            }
+        }
+        assert!(matches!(
+            ReservationCause::from_verification(Error::Budget),
+            ReservationCause::Protection
+        ));
+        assert!(matches!(
+            ReservationCause::from_acquisition(Error::Budget),
+            ReservationCause::Allowance
+        ));
+        for error in [
+            Error::Platform,
+            Error::Protection,
+            Error::Process,
+            Error::Mapping,
+            Error::Advice,
+            Error::Lock,
+        ] {
+            assert!(matches!(
+                ReservationCause::from_acquisition(error),
+                ReservationCause::Protection
+            ));
+        }
+        for error in [Error::Size, Error::Entropy] {
+            assert!(
+                matches!(ReservationCause::from_acquisition(error), ReservationCause::Defect(value) if value == error)
+            );
+        }
+        let mut ending = ReservationEnding {
+            cause: Some(ReservationCause::Protection),
+            source: Some(Error::Advice),
+            accounts: Vec::with_capacity(3),
+            unconfirmed: false,
+        };
+        ending.record(
+            0,
+            Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Unconfirmed,
+            },
+        );
+        ending.record(
+            1,
+            Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Confirmed,
+            },
+        );
+        ending.record(2, Completion::NoResources);
+        assert!(ending.unconfirmed);
+        assert!(matches!(ending.cause, Some(ReservationCause::Protection)));
+        assert_eq!(ending.source, Some(Error::Advice));
+        assert_eq!(ending.accounts.len(), 3);
+        assert_eq!(ending.accounts[0].slot, 0);
+        assert_eq!(ending.accounts[1].slot, 1);
+        assert_eq!(ending.accounts[2].slot, 2);
     }
 }

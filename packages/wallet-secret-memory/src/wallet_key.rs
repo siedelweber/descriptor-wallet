@@ -1250,6 +1250,19 @@ mod tests {
         KeyProtection::verify(65_536).unwrap()
     }
 
+    fn runtime_page() -> usize {
+        let output = std::process::Command::new("python3")
+            .args(["-c", "import os; print(os.sysconf('SC_PAGESIZE'))"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
     fn full(protection: &KeyProtection) -> FullScalar {
         FullScalar::generate(protection)
             .unwrap_or_else(|failure| panic!("scalar acquisition: {:?}", failure.cause()))
@@ -1579,6 +1592,12 @@ mod tests {
             native.page_charge(4096).unwrap()
         );
         assert_eq!(native.page_charge(4096), Ok(4096));
+        // The aggregate is checked privately; no accounting route leaves memory (´spec:wdguide:custody-native-reservation-accounting´).
+        let page = runtime_page();
+        let charge = native.page_charge(page).unwrap();
+        assert_eq!(charge % page, 0);
+        assert_eq!(page_charge(native.total, page), Ok(charge));
+        assert_eq!(page_charge(usize::MAX, page), Err(Error::Size));
         assert!(native.aligned(4096));
         assert!(matches!(
             NativeLayout::from_preallocated_size(0),
@@ -1628,6 +1647,7 @@ mod tests {
     fn wallet_workspace_cases() {
         const CASES: &[&str] = &[
             "normal",
+            "aggregate",
             "budget",
             "advice",
             "partial-seed",
@@ -1661,6 +1681,7 @@ mod tests {
         let protection = protection();
         let layout = NativeLayout::from_preallocated_size(216).unwrap();
         let before = wallet_reserved_test();
+        let charge = layout.accounting.page_charge(runtime_page()).unwrap();
         if case == "budget" {
             let mut owners = Vec::new();
             for _ in 0..16 {
@@ -1683,7 +1704,7 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(failure.cause(), Error::Advice);
-            assert!(wallet_reserved_test() > before);
+            assert_eq!(wallet_reserved_test(), before + charge);
             assert_eq!(
                 failure.complete(),
                 Completion::Erased {
@@ -1694,9 +1715,33 @@ mod tests {
             assert_eq!(wallet_reserved_test(), before);
             return;
         }
+        if case == "aggregate" {
+            let first = WalletWorkspace::acquire(&protection, &layout).unwrap_or_else(|failure| {
+                panic!("first workspace acquisition: {:?}", failure.cause())
+            });
+            let second = WalletWorkspace::acquire(&protection, &layout).unwrap_or_else(|failure| {
+                panic!("second workspace acquisition: {:?}", failure.cause())
+            });
+            let aggregate = charge.checked_mul(2).unwrap();
+            assert_eq!(
+                wallet_reserved_test(),
+                before.checked_add(aggregate).unwrap()
+            );
+            for owner in [first, second] {
+                assert_eq!(
+                    owner.complete(),
+                    Completion::Erased {
+                        unlock: Release::Confirmed,
+                        unmap: Release::Confirmed,
+                    }
+                );
+            }
+            assert_eq!(wallet_reserved_test(), before);
+            return;
+        }
         let mut workspace = WalletWorkspace::acquire(&protection, &layout)
             .unwrap_or_else(|failure| panic!("workspace acquisition: {:?}", failure.cause()));
-        assert!(wallet_reserved_test() > before);
+        assert_eq!(wallet_reserved_test(), before + charge);
         match case {
             "normal" => {
                 workspace.home.workspace_mut().unwrap()[..layout.accounting.total].fill(0xa5);
@@ -1795,7 +1840,7 @@ mod tests {
         };
         assert_eq!(answer, expected);
         if matches!(case, "ownership" | "unmap" | "both") {
-            assert!(wallet_reserved_test() > before);
+            assert_eq!(wallet_reserved_test(), before + charge);
         } else {
             assert_eq!(wallet_reserved_test(), before);
         }
