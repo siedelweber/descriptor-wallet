@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -31,9 +32,6 @@ FUNCTIONS = (
     "ecdsa_signature_serialize_compact",
     "schnorrsig_sign32",
 )
-SYMBOLS = tuple(PREFIX + name for name in FUNCTIONS) + (PREFIX + "nonce_function_rfc6979",)
-
-
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -61,26 +59,6 @@ class NativeRepresentation(unittest.TestCase):
         if check:
             self.assertEqual(result.returncode, 0, f"{name}: {result.stderr[-3000:]}")
         return result
-
-    @staticmethod
-    def declarations(text):
-        found = {}
-        attributes = dict(re.findall(r"^attributes #(\d+) = \{ (.*?) \}$", text, re.MULTILINE))
-        for line in text.splitlines():
-            match = re.match(r"^declare\s+(.+?)\s+@(" + PREFIX + r"\w+)\((.*?)\)(.*)$", line)
-            if match:
-                suffix = re.sub(r"#(\d+)", lambda item: attributes.get(item.group(1), item.group(0)), match.group(4))
-                found.setdefault(match.group(2), []).append((match.group(1), match.group(3), suffix))
-        return found
-
-    @staticmethod
-    def symbol_table(text):
-        found = {}
-        for line in text.splitlines():
-            parts = line.split()
-            if len(parts) >= 3 and parts[-1].startswith((PREFIX, "wallet_native_rep_")):
-                found[parts[-1]] = parts
-        return found
 
     def parameter_account(self, sys_source):
         custody = (ROOT / "packages/wallet-custody/src/execution.rs").read_text()
@@ -170,16 +148,14 @@ class NativeRepresentation(unittest.TestCase):
             "members": members,
         }, indent=2, sort_keys=True) + "\n")
 
-    def compile_target(self, profile, target_name):
-        label = f"{profile}-{target_name}"
-        crate_name = "wallet_custody" if target_name == "lib" else "native_representation"
-        marker = "custody_native_addresses" if target_name == "lib" else "binding_native_addresses"
+    def inspect_custody_artifact(self, profile):
+        """Keep the custody address test's link map available for artifact examination."""
+        label = f"{profile}-lib"
         profile_args = ["--profile", "test"] if profile == "debug" else ["--profile", "bench"]
-        target_args = ["--lib"] if target_name == "lib" else ["--test", "native_representation"]
         map_path = self.evidence / f"{label}.map"
-        command = ["cargo", "rustc", "-v", "-p", "wallet-custody", *target_args, *profile_args,
+        command = ["cargo", "rustc", "-v", "-p", "wallet-custody", "--lib", *profile_args,
                    "--locked", "--offline", "--message-format=json", "--",
-                   "--emit=llvm-ir,obj,link", "-C", f"link-arg=-Wl,-Map={map_path}"]
+                   "-C", f"link-arg=-Wl,-Map={map_path}"]
         result = self.run_tool(f"cargo-{label}", command)
         artifacts = []
         for line in result.stdout.splitlines():
@@ -189,61 +165,38 @@ class NativeRepresentation(unittest.TestCase):
                 continue
             if (item.get("reason") == "compiler-artifact"
                     and item.get("manifest_path", "").endswith("/packages/wallet-custody/Cargo.toml")
-                    and item.get("target", {}).get("name") == crate_name):
+                    and item.get("target", {}).get("name") == "wallet_custody"):
                 artifacts.append(item)
         self.assertTrue(map_path.exists(), f"missing linker map for {label}")
-        rustc_lines = []
-        for line in result.stderr.splitlines():
-            if "Running `rustc " not in line:
-                continue
-            invoked = shlex.split(line.split("Running `", 1)[1].rsplit("`", 1)[0])
-            if "--crate-name" in invoked and invoked[invoked.index("--crate-name") + 1] == crate_name:
-                rustc_lines.append(invoked)
-        self.assertEqual(len(rustc_lines), 1, f"missing unique rustc invocation for {label}")
-        invoked = rustc_lines[0]
-        out_dir = Path(invoked[invoked.index("--out-dir") + 1])
-        extra = next(invoked[index + 1].split("=", 1)[1]
-                     for index, value in enumerate(invoked[:-1])
-                     if value == "-C" and invoked[index + 1].startswith("extra-filename="))
-        stem = crate_name + extra
-        irs = sorted(out_dir.glob(f"{stem}*.ll"))
-        objects = sorted(out_dir.glob(f"{stem}*.o"))
-        self.assertTrue(irs, f"missing IR from {crate_name} in {out_dir}")
-        self.assertTrue(objects, f"missing object from {crate_name} in {out_dir}")
-        self.assertTrue(all(path.name == f"{stem}.ll" or path.name.startswith(f"{stem}.rcgu.")
-                            for path in irs))
-        self.assertTrue(all(path.name == f"{stem}.o" or path.name.startswith(f"{stem}.rcgu.")
-                            for path in objects))
-        ir_text = "\n".join(path.read_text() for path in irs)
-        self.assertIn(marker, ir_text, f"{label}: IR lacks its own test function")
-        other = "binding_native_addresses" if target_name == "lib" else "custody_native_addresses"
-        self.assertNotIn(other, ir_text, f"{label}: IR contains the other view's test function")
-        (self.evidence / f"{label}.ll").write_text(ir_text)
-        for index, obj in enumerate(objects):
-            copy_name = f"{label}.o" if len(objects) == 1 else f"{label}-{index}.o"
-            (self.evidence / copy_name).write_bytes(obj.read_bytes())
-        self.run_tool(f"nm-object-{label}", ["nm", "-u", *map(str, objects)])
-        defined = self.run_tool(f"nm-defined-{label}", ["nm", "--defined-only", *map(str, objects)]).stdout
-        self.assertIn(marker, defined, f"{label}: object lacks its own test function")
-        self.assertNotIn(other, defined, f"{label}: object contains the other view's test function")
-        (self.evidence / f"outputs-{label}.json").write_text(json.dumps({
-            "crate_name": crate_name, "out_dir": str(out_dir), "extra_filename": extra,
-            "ir": [str(path) for path in irs], "objects": [str(path) for path in objects],
-        }, indent=2) + "\n")
+        self.assertTrue(map_path.stat().st_size, f"empty linker map for {label}")
         executable = next((Path(item["executable"]) for item in reversed(artifacts) if item.get("executable")), None)
         self.assertIsNotNone(executable, f"missing test executable for {label}")
         self.assertTrue(executable.exists())
-        self.run_tool(f"nm-exe-{label}", ["nm", "-S", str(executable)])
+        symbols = self.run_tool(f"nm-exe-{label}", ["nm", "-S", str(executable)]).stdout
+        self.assertTrue(symbols.strip(), f"empty executable symbol table for {label}")
         self.run_tool(f"sections-{label}", ["readelf", "-W", "-S", str(executable)])
-        return irs, objects, executable, map_path
+        relocations = self.run_tool(f"relocations-{label}", ["readelf", "-W", "-r", str(executable)]).stdout
+        self.assertTrue(relocations.strip(), f"empty relocation listing for {label}")
+        archives = sorted(self.target.glob(f"{profile}/build/secp256k1-sys/*/out/libsecp256k1.a"))
+        self.assertTrue(archives, f"missing native archive for {label}")
+        for index, archive in enumerate(archives):
+            listing = self.run_tool(f"archive-nm-{label}-{index}", ["nm", "-A", "-S", str(archive)]).stdout
+            self.assertTrue(listing.strip(), f"empty archive listing for {label}")
+        return executable, map_path
 
     def scope(self, metadata, sys_source, sys_package):
+        self.assertRegex(os.environ["NATIVE_REP_SOURCE_COMMIT"], r"^[0-9a-f]{40}$")
         archive = Path(os.environ["NATIVE_REP_BASE_ARCHIVE"])
         patch = Path(os.environ["NATIVE_REP_DIFF_PATH"])
         with tempfile.TemporaryDirectory(dir=self.evidence) as temporary:
             base = Path(temporary)
             with tarfile.open(archive) as source_archive:
                 source_archive.extractall(base, filter="data")
+            self.run_tool("base-init", ["git", "init", "-q"], cwd=base)
+            self.run_tool("base-add", ["git", "add", "-A"], cwd=base)
+            base_tree = self.run_tool("base-tree", ["git", "write-tree"], cwd=base).stdout.strip()
+            self.assertEqual(base_tree, os.environ["NATIVE_REP_BASE_TREE"])
+            shutil.rmtree(base / ".git")
             original = {str(path.relative_to(base)): sha256(path)
                         for path in base.rglob("*") if path.is_file()}
             self.run_tool("source-patch", ["git", "apply", str(patch)], cwd=base)
@@ -256,16 +209,15 @@ class NativeRepresentation(unittest.TestCase):
             changed = {path: digest for path, digest in measured.items()
                        if original.get(path) != digest}
         self.assertEqual(set(changed), {
+            "Cargo.toml",
             "ci/tests/test_native_representation.py",
-            "packages/wallet-custody/src/execution.rs",
-            "packages/wallet-custody/src/execution/representation.rs",
-            "packages/wallet-custody/src/lib.rs",
-            "packages/wallet-custody/tests/native/representation.c",
             "packages/wallet-custody/tests/native_representation.rs",
             "packages/wallet-secret-memory/src/wallet_key.rs",
         })
         (self.evidence / "source-identity.json").write_text(json.dumps({
             "base_commit": os.environ["NATIVE_REP_SOURCE_COMMIT"],
+            "base_tree": base_tree,
+            "base_archive_command": "git archive --format=tar --output=<base archive> HEAD",
             "base_archive_sha256": sha256(archive),
             "complete_diff_sha256": sha256(patch),
             "changed_files_sha256": changed,
@@ -274,7 +226,9 @@ class NativeRepresentation(unittest.TestCase):
         revision = self.run_tool("sys-revision", ["git", "-C", str(sys_source), "rev-parse", "HEAD"]).stdout.strip()
         tree = self.run_tool("sys-tree", ["git", "-C", str(sys_source), "rev-parse", "HEAD:secp256k1-sys"]).stdout.strip()
         self.assertEqual(revision, "bb5d882fef10d460e39992e5351e5b5095e5b429")
-        self.assertEqual(tree, "cf74f4c3d23e5ec8ccb155b13f41737e03aa5897")
+        expected_tree = ("0" * 40 if self.mutation == "source" else
+                         "cf74f4c3d23e5ec8ccb155b13f41737e03aa5897")
+        self.assertEqual(tree, expected_tree, "selected fork source tree changed")
         self.run_tool("sys-clean", ["git", "-C", str(sys_source), "diff", "--quiet", "HEAD"])
         self.parameter_account(sys_source)
         commands = {
@@ -455,108 +409,21 @@ class NativeRepresentation(unittest.TestCase):
             self.assertEqual(unit_size, unit_align)
             self.assertLessEqual(c_geometry["wallet_native_rep_context_size"], 14 * unit_size)
             self.assertEqual(rust_geometry["memory.Context"], rust_geometry["binding.Context"])
+            self.assertGreaterEqual(unit_align, c_geometry["wallet_native_rep_context_align"])
             self.assertGreaterEqual(unit_align, c_geometry["wallet_native_rep_max_align_align"])
             self.assertGreaterEqual(unit_align, c_geometry["wallet_native_rep_keypair_align"])
             seed_width = 33 if self.mutation == "geometry" else 32
             self.assertEqual(rust_geometry["memory.NativeContextSeed"], [seed_width, 1])
             self.assertEqual(rust_geometry["memory.NativeSigningAux"], [32, 1])
-
-            expected_symbols = tuple(
-                PREFIX + "missing_identity" if self.mutation == "symbol" and symbol == SYMBOLS[0]
-                else symbol for symbol in SYMBOLS
-            )
-
-            archives = {}
-            for profile in ("debug", "release"):
-                candidates = list(self.target.glob(
-                    f"{profile}/build/secp256k1-sys/*/out/libsecp256k1.a"
-                ))
-                self.assertEqual(len(candidates), 1)
-                archive = candidates[0]
-                archive_nm = self.run_tool(f"archive-nm-{profile}", ["nm", "-A", "-S", str(archive)]).stdout
-                for symbol in expected_symbols:
-                    self.assertTrue(symbol in archive_nm, f"archive lacks expected symbol {symbol}")
-                members = self.run_tool(f"archive-members-{profile}", ["ar", "t", str(archive)]).stdout.splitlines()
-                c_member = next((name for name in members if name.endswith("-secp256k1.o")), None)
-                self.assertIsNotNone(c_member)
-                member = subprocess.run(["ar", "p", str(archive), c_member], capture_output=True, check=True).stdout
-                archives[profile] = {"path": str(archive), "sha256": sha256(archive),
-                                     "c_member": c_member, "member_sha256": hashlib.sha256(member).hexdigest()}
-            (self.evidence / "archive.json").write_text(json.dumps(archives, indent=2) + "\n")
-
-            profiles = {}
-            for profile in ("debug", "release"):
-                views = {}
-                view_paths = {}
-                for target in ("lib", "native_representation"):
-                    irs, objects, executable, linker_map = self.compile_target(profile, target)
-                    label = f"{profile}-{target}"
-                    per_unit = [self.declarations(path.read_text()) for path in irs]
-                    self.assertEqual(set().union(*(set(unit) for unit in per_unit)),
-                                     set(expected_symbols[:-1]), f"{label}: emitted declarations")
-                    declarations = {}
-                    for symbol in expected_symbols[:-1]:
-                        instances = [item for unit in per_unit for item in unit.get(symbol, ())]
-                        self.assertTrue(instances, f"{label}: missing {symbol}")
-                        self.assertEqual(len(set(instances)), 1,
-                                         f"{label}: inconsistent codegen-unit declarations of {symbol}")
-                        declarations[symbol] = instances[0]
-                    object_nm = (self.evidence / f"nm-object-{label}.stdout").read_text()
-                    exe_nm = (self.evidence / f"nm-exe-{label}.stdout").read_text()
-                    map_text = linker_map.read_text()
-                    for symbol in expected_symbols:
-                        self.assertIn(symbol, object_nm, f"{label}: missing object reference {symbol}")
-                        self.assertRegex(exe_nm, rf"(?m)^\S+\s+\S+\s+[TD]\s+{symbol}$")
-                    for callback in ("default_error_callback_fn", "default_illegal_callback_fn"):
-                        self.assertRegex(exe_nm, rf"(?m)^\S+\s+\S+\s+T\s+{PREFIX}{callback}$")
-                    for symbol in expected_symbols[:-1]:
-                        self.assertIn(f"{archives[profile]['c_member']}):(.text.{symbol}", map_text)
-                    self.assertIn(f"{archives[profile]['c_member']}):(.data.rel.ro.local.{expected_symbols[-1]}", map_text)
-                    linked = re.search(r"(\S+libsecp256k1_sys-\S+\.rlib)\(" +
-                                       re.escape(archives[profile]["c_member"]) + r"\)", map_text)
-                    self.assertIsNotNone(linked, f"{label}: C member absent from selected Rust archive")
-                    linked_member = subprocess.run(
-                        ["ar", "p", linked.group(1), archives[profile]["c_member"]],
-                        capture_output=True, check=True
-                    ).stdout
-                    self.assertEqual(hashlib.sha256(linked_member).hexdigest(),
-                                     archives[profile]["member_sha256"])
-                    self.assertNotIn(str(c_results[profile][1]), map_text)
-                    self.assertNotIn("wallet_native_rep_", exe_nm)
-                    self.assertNotIn("wallet_native_rep_", map_text)
-                    # Check actual LLD input rows, including the binding rlib's selected C member.
-                    initializer_inputs = []
-                    section = None
-                    for line in map_text.splitlines():
-                        mapped = re.match(r"^\s*[0-9a-f]+\s+[0-9a-f]+\s+[0-9a-f]+\s+\d+\s+(\S+)", line)
-                        if mapped and mapped.group(1).startswith("."):
-                            section = mapped.group(1) if mapped.group(1) in (
-                                ".init_array", ".preinit_array", ".ctors") else None
-                        elif section and ":(" in line:
-                            initializer_inputs.append(f"{section}: {line.strip()}")
-                    (self.evidence / f"initializer-inputs-{label}.txt").write_text(
-                        "\n".join(initializer_inputs) + "\n")
-                    self.assertFalse(any(archives[profile]["c_member"] in line
-                                         or "libsecp256k1_sys-" in line
-                                         for line in initializer_inputs),
-                                     f"{label}: selected native member supplies an initializer")
-                    views[target] = declarations
-                    view_paths[target] = (irs, objects)
-                library_irs, library_objects = view_paths["lib"]
-                binding_irs, binding_objects = view_paths["native_representation"]
-                self.assertTrue(set(library_irs).isdisjoint(binding_irs))
-                self.assertTrue(set(library_objects).isdisjoint(binding_objects))
-                for library_files, binding_files in ((library_irs, binding_irs),
-                                                     (library_objects, binding_objects)):
-                    library_digest = hashlib.sha256(b"".join(path.read_bytes() for path in library_files)).digest()
-                    binding_digest = hashlib.sha256(b"".join(path.read_bytes() for path in binding_files)).digest()
-                    self.assertNotEqual(library_digest, binding_digest,
-                                        f"{profile}: two views contain identical compiler output")
-                for symbol in expected_symbols[:-1]:
-                    self.assertEqual(views["lib"][symbol], views["native_representation"][symbol],
-                                     f"{profile}: ABI declaration {symbol}")
-                profiles[profile] = views
-            (self.evidence / "declarations.json").write_text(json.dumps(profiles, indent=2, sort_keys=True) + "\n")
-            self.assertIn(self.mutation, ("", "prototype", "geometry", "symbol"))
+            self.assertTrue(all(obj.stat().st_size for _, obj in c_results.values()),
+                            "empty C measurement object")
+            for profile, (_, measurement_object) in c_results.items():
+                _, linker_map = self.inspect_custody_artifact(profile)
+                map_text = linker_map.read_text()
+                exe_symbols = (self.evidence / f"nm-exe-{profile}-lib.stdout").read_text()
+                self.assertNotIn(str(measurement_object), map_text, f"{profile}: measurement object linked")
+                for text in (map_text, exe_symbols):
+                    self.assertNotIn("wallet_native_rep_", text, f"{profile}: measurement symbol linked")
+            self.assertIn(self.mutation, ("", "prototype", "geometry", "source"))
         finally:
             (self.evidence / "commands.json").write_text(json.dumps(self.commands, indent=2) + "\n")

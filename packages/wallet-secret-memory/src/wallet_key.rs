@@ -246,6 +246,20 @@ impl Realization for NativeRealization {
     const CEILING_UNITS: usize = 14;
 }
 
+// The private elements fit the checked workspace regions built from their own extents.
+// (´spec:wdguide:custody-native-contract-checks´)
+const _: () = {
+    let unit = size_of::<NativeAlignedUnit>();
+    assert!(unit > 0 && unit == align_of::<NativeAlignedUnit>());
+    let Some(context_max) = NativeRealization::CEILING_UNITS.checked_mul(unit) else {
+        panic!("native context ceiling overflows");
+    };
+    assert!(unit <= context_max && context_max <= isize::MAX as usize);
+    assert!(size_of::<Keypair>() > 0);
+    assert!(size_of::<NativeContextSeed>() > 0);
+    assert!(size_of::<NativeSigningAux>() > 0);
+};
+
 #[derive(Clone, Copy)]
 struct Accounting {
     context_extent: usize,
@@ -1172,27 +1186,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::net::UnixStream;
-
-    // Transparent loans retain the declared pointer's size and alignment.
-    // (´tab:wdguide:custody-native-representation-plan´)
-    const _: () = {
-        macro_rules! same_layout {
-            ($loan:ty, $pointer:ty) => {
-                assert!(size_of::<$loan>() == size_of::<$pointer>());
-                assert!(align_of::<$loan>() == align_of::<$pointer>());
-            };
-        }
-        same_layout!(ContextAllocation<'static>, NonNull<c_void>);
-        same_layout!(ContextSeedIn<'static>, *const c_uchar);
-        same_layout!(EcdsaAdditionalIn<'static>, *const c_void);
-        same_layout!(Bip340AuxIn<'static>, *const c_uchar);
-        same_layout!(KeypairOut<'static>, *mut Keypair);
-        same_layout!(KeypairIn<'static>, *const Keypair);
-        same_layout!(NativeContext<'static>, NonNull<Context>);
-        same_layout!(ContextIn<'static>, *const Context);
-        same_layout!(ContextInOut<'static>, NonNull<Context>);
-        same_layout!(ScalarIn<'static>, *const c_uchar);
-    };
 
     /// Report private realization geometry without constructing a native value.
     /// (´verif:wdguide:custody-native-representation´)

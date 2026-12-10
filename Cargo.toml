@@ -8,6 +8,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [workspace.lints.rust]
+improper_ctypes = "deny"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unfulfilled_lint_expectations = "deny"
