@@ -89,6 +89,128 @@
 
 **Decision (Accept the extended source check)** · `dec:wdguide:custody-native-check-acceptance` The repository owner accepts python3 ci/unsafe-check.py --root . at e6ab152eabc0f08136539fce5fb70ce5ec6db8e0 as the source check of (`gate:wpractice:unsafe-check`) for the bounded extern-block form of (`spec:wdguide:unsafe-extern-recognition`) as well as ordinary blocks, following (`proposal:wdguide:custody-native-form-readiness`) and the order of (`dec:wdguide:custody-native-form-identity`), with the precedent of (`dec:wdguide:memory-site-check-admission`). The accepting evidence is finite: python3 -B -m unittest discover -s ci/tests -p test_unsafe_check.py passes 45 test functions, including the 30 existing functions. Independent code review found eight inputs the first submission wrongly accepted, through five blocking findings, one of them a lost refusal, and a further finding of a gap the accepted block checker shared; all eight now refuse, with paired tests for the fixes: a documentation comment above the // SAFETY: argument, one between the expectation and block, an inner documentation comment in the block, an inner cfg attribute in the execution file, an inner cfg in an inline module, an extern block in a const _ initializer, an ordinary block in such an initializer, and expect(unsafe_code) on extern crate, which is BroadException. The real-tree JSON remains unchanged by the extension: main is clean with 25 files, zero rows and zero sites, and the landing tree is clean with 39 files, seven rows and seven sites. This evidence supports recognition and refusal for the bounded form while retaining the ordinary-block join; it is not a proof of safety or complete Rust recognition under (`cav:wpractice:unsafe-check-limit`). The gate continues to run the command and its fixture tests after the label check under (`gate:wpractice:label-check`) and (`spec:wdguide:unsafe-harness`). Acceptance establishes no extern-block row or non-empty extern join, admits no exact declaration site, native call, static read or dependency use, determines no representation and permits no production use; the dependency, artifact and representation holds remain under (`dec:wpractice:code-home`), (`open:wdesign:native-artifact`) and (`open:wdesign:primitive-access`). Each exact declaration site is proposed next and admitted individually before its code under (`rule:wpractice:unsafe-admission`); the actual join and compiler lint evidence remain owed under (`cav:wdguide:unsafe-lint-evidence`).
 
+**Proposal (Admit custody's exact foreign declaration)** · `proposal:wdguide:custody-native-declaration` This proposal asks the repository owner to admit, as ``dec:wdguide:custody-native-declaration-admission``, one unsafe extern block owned by wallet-custody in packages/wallet-custody/src/execution.rs at module-item level in the private module execution, with ABI C, reserved Caveat ``cav:wdguide:custody-native-declaration`` and the block-local expect(unsafe_code) reason "closed custody native declarations". The complete ordered roster, link names, exact declaration span and normalized SAFETY argument are the extern-block row in (`listing:wdguide:custody-native-declaration`), under (`schema:wdguide:unsafe-extern-rows`); its declaration value begins at the expectation's # and ends at the closing brace, with no trailing newline, and is laid out as rustfmt formats it for the workspace's 2024 edition, because formatted source that differs from the row is a changed declaration. Place the block after the module's imports and before ScalarOwnerRef, without an inline child module, cfg or documentation attribute. The module declaration and chain from the library root to execution carry no cfg or cfg_attr under (`spec:wdguide:unsafe-extern-location`), so the construction's conditional dead-code expectation on that module declaration is replaced in the same code; any lint attribute the uncalled declarations need stays outside the block and its members, whose only attributes are the reasoned unsafe_code expectation and each link_name. Bind c_int, c_uchar and c_uint to core::ffi, PublicKey, XOnlyPublicKey, Signature and NonceFn to secp256k1_sys, and all ten named operand types to wallet_secret_memory::wallet_key through ordinary private imports; usize retains the native size_t correspondence of (`ntn:wdguide:custody-native-types`). The declaration uses the actual lifetime-bound operands of (`schema:wdguide:memory-key-operands`), not substitute pointer wrappers; the fifteen foreign functions stay unmarked and the RFC6979 static immutable, with no locally restated unsafe function-pointer type and no link attribute, under (`conv:wdguide:custody-native-symbols`). Immediately before the expectation place the row's safety text, excluding its final Caveat citation, on one ordinary // SAFETY: line, followed by one ordinary // line containing only that citation; this gives exactly the normalized safety value under (`spec:wdguide:unsafe-extern-safety`). The listed row is appended to the existing version-1 sites array only with the admitted code; it is not an inventory addition here. The proposed Caveat obligation is that each declaration's symbol, C signature, pointer element and transparent argument or return representation agree with the selected binding and headers, with compiled agreement still owed under (`cond:wdguide:memory-key-abi`) and (`open:wdesign:primitive-access`). Each separately admitted caller establishes the fixed flags and extents, initialized valid inputs, aligned writable output storage, nonnull pointers except optional unused parity, and the required disjointness, especially message and signature buffers, under (`spec:wdguide:custody-native-arguments`); lifetime parameters alone do not prove these premises. Owners retain backing and prevent conflicting access through each loan, retain the returned context handle until destruction returns, and admit keypair input only after successful native initialization under (`alg:wdguide:custody-native-context`) and (`proto:wdguide:memory-key-keypair`). The declaration account is bounded to the selected without-VERIFY 64-bit build of (`cav:wdguide:custody-native-residue`); the binding's fault callbacks are not recoverable returns or loan endings, and their non-returning fault, panic and termination evidence remains owed under (`cav:wdguide:custody-native-callbacks`). The declared non-null context return also relies on the fixed valid flags and on those callbacks not returning, because creation returns null only after an illegal-argument callback. Declaring calls nothing, and source correspondence proves neither ABI agreement nor these safety premises. This request follows (`dec:wdguide:custody-native-form-identity`) and (`dec:wdguide:custody-native-check-acceptance`); its own Decision and Caveat must precede code under (`rule:wpractice:unsafe-admission`). It admits nothing now and would cover only this exact declaration, not any changed member or text, native call block or RFC6979 static read under (`open:wdesign:unsafe-admission`), representation determination under (`open:wdesign:primitive-access`), dependency-edge or artifact change under (`dec:wpractice:code-home`) and (`open:wdesign:native-artifact`), or production use under (`gate:wdguide:custody-native-implementation`) and (`gate:wdesign:native-call`). The local native dependency permission remains with the joint landing work and is not supplied by this proposal, nor is custody's use of memory's ten operand types or of the binding's PublicKey, XOnlyPublicKey, Signature and NonceFn; each must lie within the used interfaces of custody's dependency admissions held by that work, or be examined as their amendment, before this code.
+
+**Listing (Exact foreign declaration row and safety)** · `listing:wdguide:custody-native-declaration`
+
+```toml
+[[sites]]
+form = "extern-block"
+crate = "wallet-custody"
+path = "packages/wallet-custody/src/execution.rs"
+module = "execution"
+abi = "C"
+members = [
+    { kind = "fn", name = "context_preallocated_size", link_name = "rustsecp256k1_v0_14_context_preallocated_size" },
+    { kind = "fn", name = "context_preallocated_create", link_name = "rustsecp256k1_v0_14_context_preallocated_create" },
+    { kind = "fn", name = "context_randomize", link_name = "rustsecp256k1_v0_14_context_randomize" },
+    { kind = "fn", name = "context_preallocated_destroy", link_name = "rustsecp256k1_v0_14_context_preallocated_destroy" },
+    { kind = "fn", name = "ec_seckey_verify", link_name = "rustsecp256k1_v0_14_ec_seckey_verify" },
+    { kind = "fn", name = "ec_pubkey_parse", link_name = "rustsecp256k1_v0_14_ec_pubkey_parse" },
+    { kind = "fn", name = "ec_pubkey_create", link_name = "rustsecp256k1_v0_14_ec_pubkey_create" },
+    { kind = "fn", name = "ec_pubkey_serialize", link_name = "rustsecp256k1_v0_14_ec_pubkey_serialize" },
+    { kind = "fn", name = "xonly_pubkey_parse", link_name = "rustsecp256k1_v0_14_xonly_pubkey_parse" },
+    { kind = "fn", name = "keypair_create", link_name = "rustsecp256k1_v0_14_keypair_create" },
+    { kind = "fn", name = "keypair_xonly_pub", link_name = "rustsecp256k1_v0_14_keypair_xonly_pub" },
+    { kind = "fn", name = "xonly_pubkey_serialize", link_name = "rustsecp256k1_v0_14_xonly_pubkey_serialize" },
+    { kind = "fn", name = "ecdsa_sign", link_name = "rustsecp256k1_v0_14_ecdsa_sign" },
+    { kind = "static", name = "nonce_function_rfc6979", link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979" },
+    { kind = "fn", name = "ecdsa_signature_serialize_compact", link_name = "rustsecp256k1_v0_14_ecdsa_signature_serialize_compact" },
+    { kind = "fn", name = "schnorrsig_sign32", link_name = "rustsecp256k1_v0_14_schnorrsig_sign32" },
+]
+label = "cav:wdguide:custody-native-declaration"
+admission = "dec:wdguide:custody-native-declaration-admission"
+reason = "closed custody native declarations"
+safety = "These declarations name only the selected closed native roster and call nothing. Their C signatures, link names, pointer element types and transparent operand argument and return representations must agree with the selected binding and headers before use. Each separately admitted caller must establish valid aligned backing, initialized inputs and valid writable output extents, the fixed lengths and flags, null exclusions except unused parity, disjoint message and signature buffers and all other required nonoverlap. Owners retain backing and exclude conflicting access throughout each loan; the returned context handle remains tied to its allocation until destruction returns, and keypair input follows successful initialization. The selected build is without VERIFY on the examined 64-bit backends. Dependency fault callbacks must not return or resume use, and their panic and termination evidence remains owed. The declared non-null context return relies on the fixed valid flags and on these callbacks not returning. This declaration supplies no call, static-read, representation or execution permission. (´cav:wdguide:custody-native-declaration´)"
+declaration = '''#[expect(unsafe_code, reason = "closed custody native declarations")]
+unsafe extern "C" {
+    #[link_name = "rustsecp256k1_v0_14_context_preallocated_size"]
+    fn context_preallocated_size(flags: c_uint) -> usize;
+    #[link_name = "rustsecp256k1_v0_14_context_preallocated_create"]
+    fn context_preallocated_create<'a>(
+        allocation: ContextAllocation<'a>,
+        flags: c_uint,
+    ) -> NativeContext<'a>;
+    #[link_name = "rustsecp256k1_v0_14_context_randomize"]
+    fn context_randomize<'a>(context: ContextInOut<'a>, seed: ContextSeedIn<'a>) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_context_preallocated_destroy"]
+    fn context_preallocated_destroy<'a>(context: NativeContext<'a>);
+    #[link_name = "rustsecp256k1_v0_14_ec_seckey_verify"]
+    fn ec_seckey_verify<'a, 'b>(context: ContextIn<'a>, scalar: ScalarIn<'b>) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ec_pubkey_parse"]
+    fn ec_pubkey_parse<'a>(
+        context: ContextIn<'a>,
+        output: *mut PublicKey,
+        input: *const c_uchar,
+        input_len: usize,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ec_pubkey_create"]
+    fn ec_pubkey_create<'a, 'b>(
+        context: ContextIn<'a>,
+        output: *mut PublicKey,
+        scalar: ScalarIn<'b>,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ec_pubkey_serialize"]
+    fn ec_pubkey_serialize<'a>(
+        context: ContextIn<'a>,
+        output: *mut c_uchar,
+        output_len: *mut usize,
+        input: *const PublicKey,
+        flags: c_uint,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_xonly_pubkey_parse"]
+    fn xonly_pubkey_parse<'a>(
+        context: ContextIn<'a>,
+        output: *mut XOnlyPublicKey,
+        input: *const c_uchar,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_keypair_create"]
+    fn keypair_create<'a, 'b, 'c>(
+        context: ContextIn<'a>,
+        output: KeypairOut<'b>,
+        scalar: ScalarIn<'c>,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_keypair_xonly_pub"]
+    fn keypair_xonly_pub<'a, 'b>(
+        context: ContextIn<'a>,
+        output: *mut XOnlyPublicKey,
+        parity: *mut c_int,
+        keypair: KeypairIn<'b>,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_xonly_pubkey_serialize"]
+    fn xonly_pubkey_serialize<'a>(
+        context: ContextIn<'a>,
+        output: *mut c_uchar,
+        input: *const XOnlyPublicKey,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ecdsa_sign"]
+    fn ecdsa_sign<'a, 'b, 'c>(
+        context: ContextIn<'a>,
+        output: *mut Signature,
+        message: *const c_uchar,
+        scalar: ScalarIn<'b>,
+        nonce: NonceFn,
+        additional: EcdsaAdditionalIn<'c>,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979"]
+    static nonce_function_rfc6979: NonceFn;
+    #[link_name = "rustsecp256k1_v0_14_ecdsa_signature_serialize_compact"]
+    fn ecdsa_signature_serialize_compact<'a>(
+        context: ContextIn<'a>,
+        output: *mut c_uchar,
+        input: *const Signature,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_schnorrsig_sign32"]
+    fn schnorrsig_sign32<'a, 'b, 'c>(
+        context: ContextIn<'a>,
+        output: *mut c_uchar,
+        message: *const c_uchar,
+        keypair: KeypairIn<'b>,
+        auxiliary: Bip340AuxIn<'c>,
+    ) -> c_int;
+}'''
+```
+
 **Algorithm (Measure construction without enabling native use)** · `alg:wdguide:custody-native-readiness` Retain the existing safe layout checks of the actual memory declarations inside the joint construction under (`dec:wdguide:memory-key-ceiling-admission`), without exposing accounting or adding a native dependency to memory. Obtain the local native dependency admission and foreign-form support and exact declaration admissions before compiling custody's roster against the selected library. Compile the actual operands when obtaining that evidence, not substitute pointer wrappers. On the supported target, compile and retain the Rust and C comparisons, actual wrapper argument and return evidence, object geometry and symbol inspection in (`tab:wdguide:custody-native-measurements`); inspect lifetime and disjointness obligations as well as sizes. Do not claim a direct Rust function-type coercion between nominally different wrapper and pointer types, or an equal size, as the whole ABI proof. A failed comparison returns to (`open:wdesign:primitive-access`), where B requires its own admission. The repository owner accepts the representation determination before real primitive access. Obtain the exact query and later operation-site admissions before writing those sites, and the applicable artifact and operation evidence of (`gate:wdesign:native-call`) before executing them; only then measure the runtime query-to-reservation path and exercise native lifetimes and returns. This separates compilation from native execution without waiving either condition of (`cond:wdesign:landing-construction`).
 
 **Condition (The remaining stopping points)** · `cond:wdguide:custody-native-readiness-holds` Safe checks that need no binding add little: repr(transparent) already fixes each operand's layout to its pointer field, and the private accounting instance is recomputed by the construction's own tests under (`dec:wdguide:memory-key-ceiling-rustc`). The material representation evidence needs the binding and C headers in the build, so the next code step waits on the local native dependency admission and the exact declaration admissions, with the form's identity fields settled by (`dec:wdguide:custody-native-form-identity`) and the extended checker accepted by (`dec:wdguide:custody-native-check-acceptance`); this is not a complete native build ready by implication. Native dependency and artifact admission remain under (`open:wdesign:native-artifact`); declaration forms and all call/static-read sites remain under (`open:wdguide:unsafe-forms`) and (`open:wdesign:unsafe-admission`); real primitive access remains under (`open:wdesign:primitive-access`), and execution under (`gate:wdesign:native-call`). Recorded pointer-level evidence is scoped by (`cond:wdguide:memory-key-abi`), not silently renewed for the current compiler; measured C geometry, compiled cleanup, residue and panic/termination evidence remain owed. Tokio remains outside this std/native determination under (`cond:wdguide:memory-dependencies`). Both owners still accept the joint landing before publication under (`open:wdesign:shared-boundary`), with consumer pins and census and credential replacement evidence under (`req:wdesign:landing-handover`). Production opening, connection, transfer and signing retain (`open:wdguide:signing-bootstrap`), (`open:wdguide:signing-custody-connection`), (`open:wwallet:custody-design`) and (`open:wwallet:signing-design`); apart from the checker acceptance in (`dec:wdguide:custody-native-check-acceptance`), this section admits nothing and changes no existing gate.
