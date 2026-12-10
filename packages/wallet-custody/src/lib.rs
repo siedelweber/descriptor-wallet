@@ -107,9 +107,9 @@
 //! }
 //! ```
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The closed custody executor is not implemented")
+#[expect(
+    dead_code,
+    reason = "The closed custody executor is not implemented and the admitted native declarations are not yet called"
 )]
 mod execution;
 #[cfg_attr(

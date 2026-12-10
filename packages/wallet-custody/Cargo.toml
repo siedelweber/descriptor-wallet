@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+secp256k1-sys = { version = "0.14.1", git = "https://github.com/siedelweber/rust-secp256k1", rev = "bb5d882fef10d460e39992e5351e5b5095e5b429", default-features = false }
 wallet-descriptor-types = { path = "../wallet-descriptor-types" }
 wallet-rest-types = { path = "../wallet-rest-types" }
 wallet-secret-memory = { path = "../wallet-secret-memory", default-features = false }

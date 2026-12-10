@@ -1,12 +1,108 @@
+use core::ffi::{c_int, c_uchar, c_uint};
 use std::future::Future;
 
+use secp256k1_sys::{NonceFn, PublicKey, Signature, XOnlyPublicKey};
 use wallet_descriptor_types::{Descriptor, KeyType};
 use wallet_secret_memory::{
     socket::{SocketReadHalf, SocketWriteHalf},
-    wallet_key::{FullScalar, ScalarInbound, ScalarOutbound, TransferReport, XOnlyScalar},
+    wallet_key::{
+        Bip340AuxIn, ContextAllocation, ContextIn, ContextInOut, ContextSeedIn, EcdsaAdditionalIn,
+        FullScalar, KeypairIn, KeypairOut, NativeContext, ScalarIn, ScalarInbound, ScalarOutbound,
+        TransferReport, XOnlyScalar,
+    },
 };
 
 use crate::transitions::{RestRef, Transition, WorkKind, carrier_associated};
+
+// SAFETY: These declarations name only the selected closed native roster and call nothing. Their C signatures, link names, pointer element types and transparent operand argument and return representations must agree with the selected binding and headers before use. Each separately admitted caller must establish valid aligned backing, initialized inputs and valid writable output extents, the fixed lengths and flags, null exclusions except unused parity, disjoint message and signature buffers and all other required nonoverlap. Owners retain backing and exclude conflicting access throughout each loan; the returned context handle remains tied to its allocation until destruction returns, and keypair input follows successful initialization. The selected build is without VERIFY on the examined 64-bit backends. Dependency fault callbacks must not return or resume use, and their panic and termination evidence remains owed. The declared non-null context return relies on the fixed valid flags and on these callbacks not returning. This declaration supplies no call, static-read, representation or execution permission.
+// (´cav:wdguide:custody-native-declaration´)
+#[expect(unsafe_code, reason = "closed custody native declarations")]
+unsafe extern "C" {
+    #[link_name = "rustsecp256k1_v0_14_context_preallocated_size"]
+    fn context_preallocated_size(flags: c_uint) -> usize;
+    #[link_name = "rustsecp256k1_v0_14_context_preallocated_create"]
+    fn context_preallocated_create<'a>(
+        allocation: ContextAllocation<'a>,
+        flags: c_uint,
+    ) -> NativeContext<'a>;
+    #[link_name = "rustsecp256k1_v0_14_context_randomize"]
+    fn context_randomize<'a>(context: ContextInOut<'a>, seed: ContextSeedIn<'a>) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_context_preallocated_destroy"]
+    fn context_preallocated_destroy<'a>(context: NativeContext<'a>);
+    #[link_name = "rustsecp256k1_v0_14_ec_seckey_verify"]
+    fn ec_seckey_verify<'a, 'b>(context: ContextIn<'a>, scalar: ScalarIn<'b>) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ec_pubkey_parse"]
+    fn ec_pubkey_parse<'a>(
+        context: ContextIn<'a>,
+        output: *mut PublicKey,
+        input: *const c_uchar,
+        input_len: usize,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ec_pubkey_create"]
+    fn ec_pubkey_create<'a, 'b>(
+        context: ContextIn<'a>,
+        output: *mut PublicKey,
+        scalar: ScalarIn<'b>,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ec_pubkey_serialize"]
+    fn ec_pubkey_serialize<'a>(
+        context: ContextIn<'a>,
+        output: *mut c_uchar,
+        output_len: *mut usize,
+        input: *const PublicKey,
+        flags: c_uint,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_xonly_pubkey_parse"]
+    fn xonly_pubkey_parse<'a>(
+        context: ContextIn<'a>,
+        output: *mut XOnlyPublicKey,
+        input: *const c_uchar,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_keypair_create"]
+    fn keypair_create<'a, 'b, 'c>(
+        context: ContextIn<'a>,
+        output: KeypairOut<'b>,
+        scalar: ScalarIn<'c>,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_keypair_xonly_pub"]
+    fn keypair_xonly_pub<'a, 'b>(
+        context: ContextIn<'a>,
+        output: *mut XOnlyPublicKey,
+        parity: *mut c_int,
+        keypair: KeypairIn<'b>,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_xonly_pubkey_serialize"]
+    fn xonly_pubkey_serialize<'a>(
+        context: ContextIn<'a>,
+        output: *mut c_uchar,
+        input: *const XOnlyPublicKey,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ecdsa_sign"]
+    fn ecdsa_sign<'a, 'b, 'c>(
+        context: ContextIn<'a>,
+        output: *mut Signature,
+        message: *const c_uchar,
+        scalar: ScalarIn<'b>,
+        nonce: NonceFn,
+        additional: EcdsaAdditionalIn<'c>,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_nonce_function_rfc6979"]
+    static nonce_function_rfc6979: NonceFn;
+    #[link_name = "rustsecp256k1_v0_14_ecdsa_signature_serialize_compact"]
+    fn ecdsa_signature_serialize_compact<'a>(
+        context: ContextIn<'a>,
+        output: *mut c_uchar,
+        input: *const Signature,
+    ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_schnorrsig_sign32"]
+    fn schnorrsig_sign32<'a, 'b, 'c>(
+        context: ContextIn<'a>,
+        output: *mut c_uchar,
+        message: *const c_uchar,
+        keypair: KeypairIn<'b>,
+        auxiliary: Bip340AuxIn<'c>,
+    ) -> c_int;
+}
 
 pub(crate) enum ScalarOwnerRef<'a> {
     Full(&'a mut FullScalar),
