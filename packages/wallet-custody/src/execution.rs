@@ -568,6 +568,27 @@ mod tests {
             println!("{marker}");
             return;
         }
+        let budget = two_page_budget();
+        for case in CASES {
+            let output = labelled_child(
+                "execution::tests::custody_native_reservation_cases",
+                "CUSTODY_RESERVATION_CASE",
+                case,
+                "CUSTODY_RESERVATION_BUDGET",
+                budget,
+            );
+            assert!(output.status.success(), "{case}: {output:?}");
+            let marker = format!("custody reservation case finished: {case}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == marker),
+                "{case}: missing child marker: {output:?}"
+            );
+        }
+    }
+
+    fn two_page_budget() -> usize {
         let output = Command::new("python3")
             .args(["-c", "import os; print(os.sysconf('SC_PAGESIZE'))"])
             .output()
@@ -578,27 +599,22 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let budget = page.checked_mul(2).unwrap();
-        for case in CASES {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "execution::tests::custody_native_reservation_cases",
-                    "--nocapture",
-                ])
-                .env("CUSTODY_RESERVATION_CASE", case)
-                .env("CUSTODY_RESERVATION_BUDGET", budget.to_string())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{case}: {output:?}");
-            let marker = format!("custody reservation case finished: {case}");
-            assert!(
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .any(|line| line == marker),
-                "{case}: missing child marker: {output:?}"
-            );
-        }
+        page.checked_mul(2).unwrap()
+    }
+
+    fn labelled_child(
+        test: &str,
+        case_env: &str,
+        case: &str,
+        budget_env: &str,
+        budget: usize,
+    ) -> std::process::Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(case_env, case)
+            .env(budget_env, budget.to_string())
+            .output()
+            .unwrap()
     }
 
     fn run_reservation_case(case: &str, budget: usize) {
@@ -690,6 +706,179 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn context_child(expected: &str) -> bool {
+        let Ok(case) = std::env::var("CUSTODY_CONTEXT_CASE") else {
+            return false;
+        };
+        assert_eq!(case, expected);
+        let budget: usize = std::env::var("CUSTODY_CONTEXT_BUDGET")
+            .unwrap()
+            .parse()
+            .unwrap();
+        OperationsProtection::for_credential().unwrap();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+
+            let mut batch = ReservationBatch::acquire(1, 1, budget);
+            assert!(batch.cause.is_none());
+            assert_eq!(batch.workspaces.len(), 2);
+            assert!(batch.failed.is_none());
+            let fault = match case.as_str() {
+                "ordinary" => ContextFault::None,
+                "panic-after-live" => ContextFault::PanicAfterLive,
+                "forget-after-live" => ContextFault::ForgetAfterLive,
+                _ => panic!("unknown context case: {case}"),
+            };
+            select_context_fault(fault);
+            println!("custody context entered: {case}");
+            std::io::stdout().flush().unwrap();
+            if case == "ordinary" {
+                assert!(batch.exercise_contexts().is_ok());
+                assert!(
+                    batch
+                        .workspaces
+                        .iter()
+                        .all(|entry| entry.context.state == ContextState::Ended)
+                );
+                let ending = batch.complete();
+                assert!(ending.cause.is_none());
+                assert!(!ending.unconfirmed);
+                assert_eq!(ending.accounts.len(), 2);
+                for (slot, account) in ending.accounts.iter().enumerate() {
+                    assert_eq!(account.slot, slot);
+                    assert_eq!(
+                        account.completion,
+                        Completion::Erased {
+                            unlock: Release::Confirmed,
+                            unmap: Release::Confirmed,
+                        }
+                    );
+                }
+                println!("custody context completed: {case}");
+            } else if case == "forget-after-live" {
+                assert!(batch.exercise_contexts().is_ok());
+                println!("custody context completion attempted: {case}");
+                std::io::stdout().flush().unwrap();
+                let _ = batch.complete();
+                println!("custody context continued: {case}");
+            } else {
+                let _ = batch.exercise_contexts();
+                println!("custody context continued: {case}");
+            }
+        })
+        .join()
+        .unwrap();
+        true
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn context_output(case: &str, test: &str) -> std::process::Output {
+        labelled_child(
+            test,
+            "CUSTODY_CONTEXT_CASE",
+            case,
+            "CUSTODY_CONTEXT_BUDGET",
+            two_page_budget(),
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn has_marker(output: &std::process::Output, marker: &str) -> bool {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == marker)
+    }
+
+    /// Two real reserved entries create and destroy in sequence before explicit completion.
+    /// (´verif:wdguide:custody-native-context-pair´)
+    /// ´test:unit:custody-native-context-pair´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_context_pair() {
+        if context_child("ordinary") {
+            return;
+        }
+        let output = context_output("ordinary", "execution::tests::custody_native_context_pair");
+        assert!(output.status.success(), "{output:?}");
+        assert!(has_marker(&output, "custody context entered: ordinary"));
+        assert!(has_marker(&output, "custody context completed: ordinary"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn assert_context_abort(case: &str, test: &str, attempted: bool) {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let output = context_output(case, test);
+        assert_eq!(output.status.signal(), Some(6), "{case}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if case == "panic-after-live" {
+            assert!(
+                stderr.contains("context fault after live"),
+                "{case}: {stderr}"
+            );
+        }
+        assert!(
+            !stderr.contains("panic in a function that cannot unwind"),
+            "{case}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("failed to initiate panic"),
+            "{case}: {stderr}"
+        );
+        assert!(has_marker(
+            &output,
+            &format!("custody context entered: {case}")
+        ));
+        assert_eq!(
+            has_marker(
+                &output,
+                &format!("custody context completion attempted: {case}")
+            ),
+            attempted
+        );
+        assert!(!has_marker(
+            &output,
+            &format!("custody context completed: {case}")
+        ));
+        assert!(!has_marker(
+            &output,
+            &format!("custody context continued: {case}")
+        ));
+    }
+
+    /// A panic after Live aborts before the workspace can complete.
+    /// (´verif:wdguide:custody-native-context-pair´)
+    /// ´test:unit:custody-native-context-panic-after-live´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_context_panic_after_live() {
+        if context_child("panic-after-live") {
+            return;
+        }
+        assert_context_abort(
+            "panic-after-live",
+            "execution::tests::custody_native_context_panic_after_live",
+            false,
+        );
+    }
+
+    /// A forgotten Live session aborts when batch completion checks its state.
+    /// (´verif:wdguide:custody-native-context-pair´)
+    /// ´test:unit:custody-native-context-forget-after-live´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_context_forget_after_live() {
+        if context_child("forget-after-live") {
+            return;
+        }
+        assert_context_abort(
+            "forget-after-live",
+            "execution::tests::custody_native_context_forget_after_live",
+            true,
+        );
     }
 
     /// Supplied reports test the closed completion translation without simulating erasure.
