@@ -2,15 +2,16 @@ use core::ffi::{c_int, c_uchar, c_uint};
 use std::{alloc::Layout, future::Future, mem::MaybeUninit};
 
 use secp256k1_sys::{NonceFn, PublicKey, Signature, XOnlyPublicKey};
-use wallet_descriptor_types::{Descriptor, KeyType};
+use wallet_descriptor_types::{Descriptor, KeyType, Program, PublicData};
+use wallet_rest_types::{RestCause, RestFailure, RestPhase};
 use wallet_secret_memory::{
     Error,
-    socket::{SocketReadHalf, SocketWriteHalf},
+    socket::{SocketReadHalf, SocketWriteHalf, StdUnixReadHalf},
     wallet_key::{
         AcquisitionFailure, Bip340AuxIn, Completion, ContextAllocation, ContextIn, ContextInOut,
         ContextSeedIn, EcdsaAdditionalIn, FullScalar, KeyProtection, KeypairIn, KeypairOut,
         KeypairSlot, NativeContext, NativeLayout, Release, ScalarIn, ScalarInbound, ScalarOutbound,
-        TransferReport, WalletWorkspace, XOnlyScalar,
+        TransferOutcome, TransferReport, WalletWorkspace, XOnlyScalar,
     },
 };
 
@@ -142,6 +143,12 @@ enum ContextState {
     Live,
     Randomizing,
     Randomized,
+    RestoreFullSelected,
+    RestoreXOnlySelected,
+    RestorePublicRefused,
+    RestorePublicValidated,
+    RestoreFillRefused,
+    RestoreFilled,
     ScalarChecking,
     ScalarChecked,
     PublicCreating,
@@ -180,6 +187,12 @@ fn context_state_can_destroy(state: ContextState) -> bool {
     matches!(
         state,
         ContextState::Randomized
+            | ContextState::RestoreFullSelected
+            | ContextState::RestoreXOnlySelected
+            | ContextState::RestorePublicRefused
+            | ContextState::RestorePublicValidated
+            | ContextState::RestoreFillRefused
+            | ContextState::RestoreFilled
             | ContextState::ScalarChecked
             | ContextState::PublicRefused
             | ContextState::PublicSerialized
@@ -200,6 +213,22 @@ fn context_state_can_destroy(state: ContextState) -> bool {
 
 fn context_state_can_complete(state: ContextState) -> bool {
     matches!(state, ContextState::Fresh | ContextState::Ended)
+}
+
+fn restoration_selection(state: ContextState, key_type: KeyType) -> Option<ContextState> {
+    match (state, key_type) {
+        (ContextState::Randomized, KeyType::FullV1) => Some(ContextState::RestoreFullSelected),
+        (ContextState::Randomized, KeyType::XOnlyV1) => Some(ContextState::RestoreXOnlySelected),
+        _ => None,
+    }
+}
+
+fn restoration_fill(state: ContextState, complete: bool) -> Option<ContextState> {
+    match (state, complete) {
+        (ContextState::RestorePublicValidated, true) => Some(ContextState::RestoreFilled),
+        (ContextState::RestorePublicValidated, false) => Some(ContextState::RestoreFillRefused),
+        _ => None,
+    }
 }
 
 struct ContextStateGuard {
@@ -318,14 +347,18 @@ fn compressed_prefix_valid(prefix: u8) -> bool {
 fn full_parse_entry(state: ContextState) -> bool {
     matches!(
         state,
-        ContextState::EcdsaSerialized | ContextState::FullControlRefused
+        ContextState::EcdsaSerialized
+            | ContextState::FullControlRefused
+            | ContextState::RestoreFullSelected
     )
 }
 
 fn xonly_parse_entry(state: ContextState) -> bool {
     matches!(
         state,
-        ContextState::Bip340Signed | ContextState::XOnlyControlRefused
+        ContextState::Bip340Signed
+            | ContextState::XOnlyControlRefused
+            | ContextState::RestoreXOnlySelected
     )
 }
 
@@ -340,11 +373,31 @@ fn classify_public_parse_result(
         (ContextState::Bip340Signed, 0) => Some((ContextState::XOnlyControlRefused, false)),
         (ContextState::XOnlyControlRefused, 0) => Some((ContextState::XOnlyParseRefused, false)),
         (ContextState::XOnlyControlRefused, 1) => Some((ContextState::XOnlyParsed, true)),
+        (ContextState::RestoreFullSelected | ContextState::RestoreXOnlySelected, 0) => {
+            Some((ContextState::RestorePublicRefused, false))
+        }
+        (ContextState::RestoreFullSelected | ContextState::RestoreXOnlySelected, 1) => {
+            Some((ContextState::RestorePublicValidated, true))
+        }
         _ => None,
     }
 }
 
 impl<'a> ContextSession<'a> {
+    fn select_restoration(&mut self, key_type: KeyType) {
+        let Some(next) = restoration_selection(self.state.state, key_type) else {
+            std::process::abort();
+        };
+        self.state.state = next;
+    }
+
+    fn record_restoration_fill(&mut self, complete: bool) {
+        let Some(next) = restoration_fill(self.state.state, complete) else {
+            std::process::abort();
+        };
+        self.state.state = next;
+    }
+
     fn new(state: &'a mut ContextStateGuard) -> Self {
         if state.state != ContextState::Fresh {
             std::process::abort();
@@ -362,7 +415,7 @@ impl<'a> ContextSession<'a> {
         }
         self.state.state = ContextState::Creating;
         let flags = secp256k1_sys::SECP256K1_START_NONE;
-        // SAFETY: The fixed flags are the binding's NONE value used by the actual query for this allocation. The sole caller ReservationBatch::exercise_contexts supplied ContextAllocation from a successfully prepared, owned WalletWorkspace with live writable contiguous backing of sufficient extent and alignment. The context extent is exclusively lent, with no overlapping access, fork or invalidation. The retained workspace account and armed ContextSession guard withhold reuse and completion from creation entry until destruction of the returned handle returns. Declaration and selected archive agreement, ordinary initialization and non-returning default fault handling are required; with valid flags and backing the returned pointer is non-null. No null fallback or other context operation is supplied.
+        // SAFETY: The fixed flags are the binding's NONE value used by the actual query for this allocation. The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplied ContextAllocation from a successfully prepared, owned WalletWorkspace with live writable contiguous backing of sufficient extent and alignment. The context extent is exclusively lent, with no overlapping access, fork or invalidation. The retained workspace account and armed ContextSession guard withhold reuse and completion from creation entry until destruction of the returned handle returns. Declaration and selected archive agreement, ordinary initialization and non-returning default fault handling are required; with valid flags and backing the returned pointer is non-null. No null fallback or other context operation is supplied.
         // (´cav:wdguide:custody-native-context-create´)
         let context = unsafe { context_preallocated_create(allocation, flags) };
         self.context = Some(context);
@@ -379,7 +432,7 @@ impl<'a> ContextSession<'a> {
         };
         self.state.state = ContextState::Randomizing;
         let context = handle.in_out();
-        // SAFETY: The sole caller ReservationBatch::exercise_contexts supplies the fresh initialized seed from the same successfully prepared, owned workspace as this session's successfully created proper live context. context is the exclusive loan from the retained NativeContext::in_out; seed is a non-null ContextSeedIn covering the header's full 32-byte input in a disjoint region. Both regions remain backed in the current process throughout the call, with no overlapping access, fork, preparation, completion or other native work. The callbacks are unchanged, the account is Randomizing, and the handle and workspace remain retained until destruction returns. C reads the seed without retaining its pointer; custody extracts no pointer or byte copy. Declaration and selected archive agreement, the without-VERIFY build and non-returning default fault handling are required. Only result 1 records Randomized; no other result permits continuation or cleanup. No key use or further operation is supplied.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplies the fresh initialized seed from the same successfully prepared, owned workspace as this session's successfully created proper live context. context is the exclusive loan from the retained NativeContext::in_out; seed is a non-null ContextSeedIn covering the header's full 32-byte input in a disjoint region. Both regions remain backed in the current process throughout the call, with no overlapping access, fork, preparation, completion or other native work. The callbacks are unchanged, the account is Randomizing, and the handle and workspace remain retained until destruction returns. C reads the seed without retaining its pointer; custody extracts no pointer or byte copy. Declaration and selected archive agreement, the without-VERIFY build and non-returning default fault handling are required. Only result 1 records Randomized; no other result permits continuation or cleanup. No key use or further operation is supplied.
         // (´cav:wdguide:custody-native-randomize´)
         let result = unsafe { context_randomize(context, seed) };
         if result != 1 {
@@ -390,7 +443,11 @@ impl<'a> ContextSession<'a> {
 
     #[expect(unsafe_code, reason = "owned protected scalar validation")]
     fn verify_scalar(&mut self, owner: &FullScalar) -> Result<bool, Error> {
-        if self.state.state != ContextState::Randomized || self.context.is_none() {
+        if !matches!(
+            self.state.state,
+            ContextState::Randomized | ContextState::RestoreFilled
+        ) || self.context.is_none()
+        {
             std::process::abort();
         }
         let scalar = owner.scalar_in()?;
@@ -399,7 +456,7 @@ impl<'a> ContextSession<'a> {
         };
         self.state.state = ContextState::ScalarChecking;
         let context = handle.input();
-        // SAFETY: The sole caller ReservationBatch::exercise_contexts retains the complete generated FullScalar and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from FullScalar::scalar_in covering the initialized readable 32-byte field. Their protected backing is disjoint and remains live with no mutation, release, fork, conflicting access or other native work throughout the call and loans. The account is ScalarChecking and retains both owners until the call returns; the context remains owned until destruction returns. C retains neither input pointer and writes no caller output buffer. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. Only ordinary 0 or 1 records ScalarChecked; neither result supplies derivation, signing or a live wallet key.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains the complete generated FullScalar or completely received FullScalar of the restoration exercise and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from FullScalar::scalar_in covering the initialized readable 32-byte field. Their protected backing is disjoint and remains live with no mutation, release, fork, conflicting access or other native work throughout the call and loans. The account is ScalarChecking and retains both owners until the call returns; the context remains owned until destruction returns. C retains neither input pointer and writes no caller output buffer. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. Only ordinary 0 or 1 records ScalarChecked; neither result supplies derivation, signing or a live wallet key.
         // (´cav:wdguide:custody-native-scalar-check´)
         let result = unsafe { ec_seckey_verify(context, scalar) };
         if result != 0 && result != 1 {
@@ -411,7 +468,11 @@ impl<'a> ContextSession<'a> {
 
     #[expect(unsafe_code, reason = "owned protected x-only scalar validation")]
     fn verify_xonly_scalar(&mut self, owner: &XOnlyScalar) -> Result<bool, Error> {
-        if self.state.state != ContextState::Randomized || self.context.is_none() {
+        if !matches!(
+            self.state.state,
+            ContextState::Randomized | ContextState::RestoreFilled
+        ) || self.context.is_none()
+        {
             std::process::abort();
         }
         let scalar = owner.scalar_in()?;
@@ -420,7 +481,7 @@ impl<'a> ContextSession<'a> {
         };
         self.state.state = ContextState::ScalarChecking;
         let context = handle.input();
-        // SAFETY: The sole caller ReservationBatch::exercise_contexts retains the complete generated XOnlyScalar and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from XOnlyScalar::scalar_in covering the initialized readable 32-byte field. Their protected backing is disjoint and remains live with no mutation, release, fork, conflicting access or other native work throughout the call and loans. The account is ScalarChecking and retains both owners until the call returns; the context remains owned until destruction returns. C retains neither input pointer and writes no caller output buffer. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. Only ordinary 0 or 1 records ScalarChecked; neither result supplies derivation, signing or a live wallet key.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains the complete generated XOnlyScalar or completely received XOnlyScalar of the restoration exercise and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from XOnlyScalar::scalar_in covering the initialized readable 32-byte field. Their protected backing is disjoint and remains live with no mutation, release, fork, conflicting access or other native work throughout the call and loans. The account is ScalarChecking and retains both owners until the call returns; the context remains owned until destruction returns. C retains neither input pointer and writes no caller output buffer. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. Only ordinary 0 or 1 records ScalarChecked; neither result supplies derivation, signing or a live wallet key.
         // (´cav:wdguide:custody-native-xonly-scalar-check´)
         let result = unsafe { ec_seckey_verify(context, scalar) };
         if result != 0 && result != 1 {
@@ -446,7 +507,7 @@ impl<'a> ContextSession<'a> {
         let output = slot.output();
         let context = handle.input();
         self.state.state = ContextState::KeypairCreating;
-        // SAFETY: The sole caller ReservationBatch::exercise_contexts retains the same complete XOnlyScalar that returned valid and this session's successfully created and randomized proper live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from XOnlyScalar::scalar_in covering its initialized readable 32-byte field. output is the exclusive KeypairOut from this workspace's KeypairSlot, non-null, aligned and writable for the selected native keypair extent. Context, original scalar and keypair regions are disjoint and remain backed with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is KeypairCreating and both protected owners remain retained until actual ending and context destruction. C retains no pointer. Only result 1 authorizes an input loan of this keypair; result 0 yields no usable keypair and no retry, and any other result aborts. The keypair stays in protected storage until accounted workspace erasure. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. No signing or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains the same complete XOnlyScalar that returned valid and this session's successfully created and randomized proper live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from XOnlyScalar::scalar_in covering its initialized readable 32-byte field. output is the exclusive KeypairOut from this workspace's KeypairSlot, non-null, aligned and writable for the selected native keypair extent. Context, original scalar and keypair regions are disjoint and remain backed with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is KeypairCreating and both protected owners remain retained until actual ending and context destruction. C retains no pointer. Only result 1 authorizes an input loan of this keypair; result 0 yields no usable keypair and no retry, and any other result aborts. The keypair stays in protected storage until accounted workspace erasure. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. No signing or production permission follows.
         // (´cav:wdguide:custody-native-keypair-create´)
         let result = unsafe { keypair_create(context, output, scalar) };
         match classify_public_create(result) {
@@ -477,7 +538,7 @@ impl<'a> ContextSession<'a> {
         let parity = &mut parity_value;
         let context = handle.input();
         self.state.state = ContextState::XOnlyExtracting;
-        // SAFETY: The sole caller ReservationBatch::exercise_contexts supplies InitializedKeypair only after result 1 of this path's keypair creation and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; keypair is the non-null aligned KeypairIn from the same retained protected slot, initialized by that creation and unmodified since. output is a distinct non-null aligned writable MaybeUninit<XOnlyPublicKey> slot of the binding's full extent; parity points to a separate aligned writable c_int. All regions remain backed and disjoint for the call with no conflicting access, mutation of inputs, fork, invalidation, completion or other native work. The account is XOnlyExtracting; C retains no pointer and the protected keypair and context remain owned through native ending and context destruction. Only result 1 with parity 0 or 1 permits serialization of this public object; any disagreement aborts without output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. No secret extraction, signing or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplies InitializedKeypair only after result 1 of this path's keypair creation and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; keypair is the non-null aligned KeypairIn from the same retained protected slot, initialized by that creation and unmodified since. output is a distinct non-null aligned writable MaybeUninit<XOnlyPublicKey> slot of the binding's full extent; parity points to a separate aligned writable c_int. All regions remain backed and disjoint for the call with no conflicting access, mutation of inputs, fork, invalidation, completion or other native work. The account is XOnlyExtracting; C retains no pointer and the protected keypair and context remain owned through native ending and context destruction. Only result 1 with parity 0 or 1 permits serialization of this public object; any disagreement aborts without output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. No secret extraction, signing or production permission follows.
         // (´cav:wdguide:custody-native-keypair-xonly´)
         let result = unsafe { keypair_xonly_pub(context, output, parity, keypair) };
         if !extracted_xonly_complete(result, parity_value) {
@@ -503,7 +564,7 @@ impl<'a> ContextSession<'a> {
         let output = public.as_mut_ptr();
         let context = handle.input();
         self.state.state = ContextState::XOnlySerializing;
-        // SAFETY: The sole caller ReservationBatch::exercise_contexts supplies ExtractedXOnly only after result 1 of this path's extraction and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; input is the non-null aligned pointer to that initialized unchanged XOnlyPublicKey in its retained private slot. output is a distinct non-null writable 32-byte array. All extents remain backed and disjoint for the call with no conflicting access, input mutation, fork, invalidation, completion or other native work. The account is XOnlySerializing; C retains no pointer and the context remains owned until destruction returns. Only result 1 permits observing the public bytes; any other result aborts without partial output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. The protected keypair still requires owned workspace completion. No descriptor correspondence, signing or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplies ExtractedXOnly only after result 1 of this path's extraction and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; input is the non-null aligned pointer to that initialized unchanged XOnlyPublicKey in its retained private slot. output is a distinct non-null writable 32-byte array. All extents remain backed and disjoint for the call with no conflicting access, input mutation, fork, invalidation, completion or other native work. The account is XOnlySerializing; C retains no pointer and the context remains owned until destruction returns. Only result 1 permits observing the public bytes; any other result aborts without partial output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. The protected keypair still requires owned workspace completion. The serialization itself supplies no descriptor correspondence, signing or production permission.
         // (´cav:wdguide:custody-native-xonly-serialize´)
         let result = unsafe { xonly_pubkey_serialize(context, output, input) };
         if result != 1 {
@@ -561,7 +622,7 @@ impl<'a> ContextSession<'a> {
         let output = slot.as_mut_ptr();
         let context = handle.input();
         self.state.state = ContextState::PublicCreating;
-        // SAFETY: The sole caller ReservationBatch::exercise_contexts retains the same complete FullScalar that returned valid and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from FullScalar::scalar_in covering its initialized readable 32-byte field. output comes from the private MaybeUninit<PublicKey> slot and is non-null, aligned and writable for the binding's full PublicKey extent; no initialized Rust PublicKey is assumed. The three backing regions are disjoint and remain live with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is PublicCreating; both protected owners remain retained until actual ending and the context remains owned until destruction returns. C retains no pointer. Only result 1 permits serialization of this output; result 0 leaves no usable public object and no retry, and any other result aborts. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. No descriptor, key use or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains the same complete FullScalar that returned valid and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from FullScalar::scalar_in covering its initialized readable 32-byte field. output comes from the private MaybeUninit<PublicKey> slot and is non-null, aligned and writable for the binding's full PublicKey extent; no initialized Rust PublicKey is assumed. The three backing regions are disjoint and remain live with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is PublicCreating; both protected owners remain retained until actual ending and the context remains owned until destruction returns. C retains no pointer. Only result 1 permits serialization of this output; result 0 leaves no usable public object and no retry, and any other result aborts. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. No descriptor, key use or production permission follows.
         // (´cav:wdguide:custody-native-pubkey-create´)
         let result = unsafe { ec_pubkey_create(context, output, scalar) };
         match classify_public_create(result) {
@@ -593,7 +654,7 @@ impl<'a> ContextSession<'a> {
         let flags = secp256k1_sys::SECP256K1_SER_COMPRESSED;
         let context = handle.input();
         self.state.state = ContextState::PublicSerializing;
-        // SAFETY: The sole caller ReservationBatch::exercise_contexts supplies the CreatedPublic produced only by result 1 of this path's creation and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; input is the non-null aligned pointer to that unchanged initialized PublicKey in its retained private slot. output is a distinct writable 33-byte array and output_len points to a separate aligned writable usize initialized to that exact capacity. flags is the binding's SECP256K1_SER_COMPRESSED. All extents remain backed for the call with no overlapping access, input mutation, fork, invalidation, completion or other native work. The account is PublicSerializing; C retains no pointer and the context remains owned until destruction returns. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. Only result 1 and the exact output length permit inspecting the compressed public bytes; any disagreement aborts with no partial output or completion claim. No descriptor correspondence, signing or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplies the CreatedPublic produced only by result 1 of this path's creation and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; input is the non-null aligned pointer to that unchanged initialized PublicKey in its retained private slot. output is a distinct writable 33-byte array and output_len points to a separate aligned writable usize initialized to that exact capacity. flags is the binding's SECP256K1_SER_COMPRESSED. All extents remain backed for the call with no overlapping access, input mutation, fork, invalidation, completion or other native work. The account is PublicSerializing; C retains no pointer and the context remains owned until destruction returns. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. Only result 1 and the exact output length permit inspecting the compressed public bytes; any disagreement aborts with no partial output or completion claim. The serialization itself supplies no descriptor correspondence, signing or production permission.
         // (´cav:wdguide:custody-native-pubkey-serialize´)
         let result = unsafe { ec_pubkey_serialize(context, output, output_len, input, flags) };
         if !serialized_public_complete(result, length) {
@@ -683,7 +744,11 @@ impl<'a> ContextSession<'a> {
             if entry == ContextState::EcdsaSerialized {
                 std::process::abort();
             }
-            self.state.state = ContextState::FullParseRefused;
+            self.state.state = if entry == ContextState::RestoreFullSelected {
+                ContextState::RestorePublicRefused
+            } else {
+                ContextState::FullParseRefused
+            };
             return false;
         }
         let Some(handle) = self.context.as_mut() else {
@@ -695,7 +760,7 @@ impl<'a> ContextSession<'a> {
         let input = encoded.as_ptr();
         let input_len = encoded.len();
         self.state.state = ContextState::FullParsing;
-        // SAFETY: The sole construction caller ReservationBatch::exercise_contexts retains this session's successfully created and randomized proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input points to the complete initialized readable public 33-byte array with prefix 0x02 or 0x03 and input_len is its exact length; invalid point data is permitted, not an invalid pointer. output is a distinct non-null aligned writable MaybeUninit<PublicKey> slot of the binding's full extent. Context, input and output remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is FullParsing; C retains no pointer and the context remains owned until destruction returns. The output is discarded unread on both ordinary results. In the control phase only result 0 records FullControlRefused; unexpected acceptance aborts. In the derived phase result 0 records destroy-only FullParseRefused and result 1 records destroy-only FullParsed. A result outside 0 or 1 aborts. Declaration and selected archive agreement, the without-VERIFY build, all-return and separately examined non-returning default callback handling are required. No protected fill, descriptor correspondence or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains this session's successfully created and randomized proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input points to the complete initialized readable public 33-byte array with prefix 0x02 or 0x03 and input_len is its exact length; invalid point data is permitted, not an invalid pointer. output is a distinct non-null aligned writable MaybeUninit<PublicKey> slot of the binding's full extent. Context, input and output remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is FullParsing; C retains no pointer and the context remains owned until destruction returns. The output is discarded unread on both ordinary results. On exercise_contexts, in the control phase only result 0 records FullControlRefused; unexpected acceptance aborts. In the derived phase result 0 records destroy-only FullParseRefused and result 1 records destroy-only FullParsed. On exercise_restoration, the selected-public phase occurs before destination acquisition: ordinary 0 records destroy-only RestorePublicRefused and ordinary 1 records RestorePublicValidated, with no retry after refusal. A result outside 0 or 1 aborts. Declaration and selected archive agreement, the without-VERIFY build, all-return and separately examined non-returning default callback handling are required. Only exercise_restoration's selected-public result 1 permits the matching protected fill; no descriptor correspondence or production permission follows.
         // (´cav:wdguide:custody-native-full-parse´)
         let result = unsafe { ec_pubkey_parse(context, output, input, input_len) };
         let Some((state, accepted)) = classify_public_parse_result(entry, result) else {
@@ -719,7 +784,7 @@ impl<'a> ContextSession<'a> {
         let output = slot.as_mut_ptr();
         let input = encoded.as_ptr();
         self.state.state = ContextState::XOnlyParsing;
-        // SAFETY: The sole construction caller ReservationBatch::exercise_contexts retains this session's successfully created and randomized proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input is non-null and covers the complete initialized readable public 32-byte x-only array; invalid point data is permitted, not an invalid pointer. output is a distinct non-null aligned writable MaybeUninit<XOnlyPublicKey> slot of the binding's full extent. Context, input and output remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is XOnlyParsing; C retains no pointer and the context remains owned until destruction returns. The output is discarded unread on both ordinary results. In the control phase only result 0 records XOnlyControlRefused; unexpected acceptance aborts. In the derived phase result 0 records destroy-only XOnlyParseRefused and result 1 records destroy-only XOnlyParsed. A result outside 0 or 1 aborts. Declaration and selected archive agreement, the without-VERIFY build, all-return and separately examined non-returning default callback handling are required. No protected fill, descriptor correspondence or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains this session's successfully created and randomized proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input is non-null and covers the complete initialized readable public 32-byte x-only array; invalid point data is permitted, not an invalid pointer. output is a distinct non-null aligned writable MaybeUninit<XOnlyPublicKey> slot of the binding's full extent. Context, input and output remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is XOnlyParsing; C retains no pointer and the context remains owned until destruction returns. The output is discarded unread on both ordinary results. On exercise_contexts, in the control phase only result 0 records XOnlyControlRefused; unexpected acceptance aborts. In the derived phase result 0 records destroy-only XOnlyParseRefused and result 1 records destroy-only XOnlyParsed. On exercise_restoration, the selected-public phase occurs before destination acquisition: ordinary 0 records destroy-only RestorePublicRefused and ordinary 1 records RestorePublicValidated, with no retry after refusal. A result outside 0 or 1 aborts. Declaration and selected archive agreement, the without-VERIFY build, all-return and separately examined non-returning default callback handling are required. Only exercise_restoration's selected-public result 1 permits the matching protected fill; no descriptor correspondence or production permission follows.
         // (´cav:wdguide:custody-native-xonly-parse´)
         let result = unsafe { xonly_pubkey_parse(context, output, input) };
         let Some((state, accepted)) = classify_public_parse_result(entry, result) else {
@@ -738,7 +803,7 @@ impl<'a> ContextSession<'a> {
         let Some(context) = self.context.take() else {
             std::process::abort();
         };
-        // SAFETY: This consumes the sole NativeContext returned by this session's successful preallocated creation, with unchanged callbacks and live retained backing in the current process. The sole caller ReservationBatch::exercise_contexts has ended all other loans and native work; there is no conflicting access, fork or invalidation. The retained account is Destroying and prevents reuse, erasure or release until this call returns. The context is proper, not static, cloned, already destroyed or allocated by another constructor. Declaration and selected archive agreement and non-returning default fault handling are required. Only ordinary return records Ended; no retry or cleanup claim follows a callback, panic or non-return.
+        // SAFETY: This consumes the sole NativeContext returned by this session's successful preallocated creation, with unchanged callbacks and live retained backing in the current process. The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, has ended all other loans and native work; there is no conflicting access, fork or invalidation. The retained account is Destroying and prevents reuse, erasure or release until this call returns. The context is proper, not static, cloned, already destroyed or allocated by another constructor. Declaration and selected archive agreement and non-returning default fault handling are required. Only ordinary return records Ended; no retry or cleanup claim follows a callback, panic or non-return.
         // (´cav:wdguide:custody-native-context-destroy´)
         unsafe { context_preallocated_destroy(context) };
         self.state.state = ContextState::Ended;
@@ -833,9 +898,58 @@ struct PublicConstruction {
     parity: Option<c_int>,
     control_refused: Option<bool>,
     parsed: Option<bool>,
+    restore_public: Option<bool>,
+    transfer: Option<TransferReport>,
+    correspondence: Option<bool>,
+    restore_cause: Option<crate::values::CustodyCause>,
+    rest_failure: Option<RestFailure>,
+    restore_phase: Option<ContextState>,
+    ended_before_completion: Option<bool>,
 }
 
 impl ScalarConstruction {
+    // No caller until the executing test extension (´verif:wdguide:custody-native-restoration´).
+    #[expect(dead_code, reason = "joined before its executing test extension")]
+    async fn restore(
+        descriptor: Descriptor,
+        transition: &Transition,
+        reference: RestRef,
+        half: &mut StdUnixReadHalf<'_>,
+        budget: usize,
+    ) -> ScalarConstructionEnding {
+        let mut construction = Self {
+            batch: ReservationBatch::acquire(0, 1, budget),
+            scalar: ScalarAcquisition::NotAttempted,
+        };
+        let protection = if construction.batch.cause.is_none() {
+            match KeyProtection::verify(budget) {
+                Ok(protection) => Some(protection),
+                Err(error) => {
+                    construction.scalar = ScalarAcquisition::VerificationFailed(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let public = if let Some(protection) = protection.as_ref() {
+            construction
+                .batch
+                .exercise_restoration(
+                    &mut construction.scalar,
+                    protection,
+                    descriptor,
+                    transition,
+                    reference,
+                    half,
+                )
+                .await
+        } else {
+            Ok(PublicConstruction::default())
+        };
+        construction.complete(public)
+    }
+
     fn exercise(&mut self) -> Result<PublicConstruction, Error> {
         match &self.scalar {
             ScalarAcquisition::AcquiredFull(owner) => self
@@ -1068,6 +1182,193 @@ impl ReservationBatch {
                 break;
             }
         }
+        Ok(report)
+    }
+
+    async fn exercise_restoration(
+        &mut self,
+        scalar: &mut ScalarAcquisition,
+        protection: &KeyProtection,
+        descriptor: Descriptor,
+        transition: &Transition,
+        reference: RestRef,
+        half: &mut StdUnixReadHalf<'_>,
+    ) -> Result<PublicConstruction, Error> {
+        let mut report = PublicConstruction::default();
+        if self.cause.is_some() {
+            return Ok(report);
+        }
+        if self.workspaces.len() != 1 || !matches!(scalar, ScalarAcquisition::NotAttempted) {
+            std::process::abort();
+        }
+        let entry = &mut self.workspaces[0];
+        entry.context.require_fresh();
+        let prepared = entry.owner.prepare()?;
+        let (allocation, seed, _, keypair) = prepared.into_parts();
+        let mut session = ContextSession::new(&mut entry.context);
+        session.create(allocation);
+        session.randomize(seed);
+        let operation: Result<(), Error> = 'operation: {
+            let mut keypair = keypair;
+            let selected = match (
+                descriptor.key_type(),
+                descriptor.program(),
+                descriptor.public_data(),
+            ) {
+                (KeyType::FullV1, Program::EcdsaV1, PublicData::FullPoint33(bytes)) => {
+                    session.select_restoration(KeyType::FullV1);
+                    session.parse_full(bytes)
+                }
+                (KeyType::XOnlyV1, Program::Bip340V1, PublicData::XOnly32(bytes)) => {
+                    session.select_restoration(KeyType::XOnlyV1);
+                    session.parse_xonly(bytes)
+                }
+                _ => std::process::abort(),
+            };
+            report.restore_public = Some(selected);
+            if !selected {
+                report.restore_cause = Some(crate::values::CustodyCause::InvalidStoredState);
+                break 'operation Ok(());
+            }
+            *scalar = match descriptor.key_type() {
+                KeyType::FullV1 => match FullScalar::restoration_destination(protection) {
+                    Ok(owner) => ScalarAcquisition::AcquiredFull(owner),
+                    Err(failure) => ScalarAcquisition::AcquisitionFailed(failure),
+                },
+                KeyType::XOnlyV1 => match XOnlyScalar::restoration_destination(protection) {
+                    Ok(owner) => ScalarAcquisition::AcquiredXOnly(owner),
+                    Err(failure) => ScalarAcquisition::AcquisitionFailed(failure),
+                },
+            };
+            let report_transfer = match scalar {
+                ScalarAcquisition::AcquiredFull(owner) => {
+                    let Some(mut sink) = ProtectedSink::new(
+                        transition,
+                        reference,
+                        descriptor,
+                        ScalarOwnerRef::Full(owner),
+                    ) else {
+                        report.rest_failure = Some(RestFailure::new(
+                            RestPhase::Transfer,
+                            RestCause::ProtocolMismatch,
+                        ));
+                        session.record_restoration_fill(false);
+                        break 'operation Ok(());
+                    };
+                    sink.read_from(half).await
+                }
+                ScalarAcquisition::AcquiredXOnly(owner) => {
+                    let Some(mut sink) = ProtectedSink::new(
+                        transition,
+                        reference,
+                        descriptor,
+                        ScalarOwnerRef::XOnly(owner),
+                    ) else {
+                        report.rest_failure = Some(RestFailure::new(
+                            RestPhase::Transfer,
+                            RestCause::ProtocolMismatch,
+                        ));
+                        session.record_restoration_fill(false);
+                        break 'operation Ok(());
+                    };
+                    sink.read_from(half).await
+                }
+                ScalarAcquisition::AcquisitionFailed(_) => break 'operation Ok(()),
+                _ => std::process::abort(),
+            };
+            report.transfer = Some(report_transfer);
+            match report_transfer.outcome() {
+                TransferOutcome::Complete if report_transfer.accepted() == 32 => {}
+                TransferOutcome::Complete => break 'operation Err(Error::Size),
+                TransferOutcome::Incomplete => {
+                    report.rest_failure = Some(RestFailure::new(
+                        RestPhase::Transfer,
+                        RestCause::TransferIncomplete,
+                    ));
+                    report.restore_cause = Some(crate::values::CustodyCause::InvalidStoredState);
+                    session.record_restoration_fill(false);
+                    break 'operation Ok(());
+                }
+                TransferOutcome::ProtocolMismatch => {
+                    report.rest_failure = Some(RestFailure::new(
+                        RestPhase::Transfer,
+                        RestCause::ProtocolMismatch,
+                    ));
+                    session.record_restoration_fill(false);
+                    break 'operation Ok(());
+                }
+                TransferOutcome::OwnershipRefused => {
+                    report.restore_cause = Some(crate::values::CustodyCause::Protection);
+                    session.record_restoration_fill(false);
+                    break 'operation Ok(());
+                }
+            }
+            session.record_restoration_fill(true);
+            match scalar {
+                ScalarAcquisition::AcquiredFull(owner) => {
+                    let valid = match session.verify_scalar(owner) {
+                        Ok(valid) => valid,
+                        Err(error) => break 'operation Err(error),
+                    };
+                    report.validity = Some(valid);
+                    if !valid {
+                        report.restore_cause = Some(crate::values::CustodyCause::InvalidScalar);
+                        break 'operation Ok(());
+                    }
+                    match session.create_public(owner) {
+                        Ok(Some(created)) => {
+                            report.created = Some(true);
+                            let encoded = session.serialize_public(created);
+                            report.correspondence =
+                                Some(encoded.as_slice() == descriptor.public_data().as_bytes());
+                            report.compressed = Some(encoded);
+                        }
+                        Ok(None) => {
+                            report.created = Some(false);
+                            report.restore_cause = Some(crate::values::CustodyCause::InvalidScalar);
+                        }
+                        Err(error) => break 'operation Err(error),
+                    }
+                }
+                ScalarAcquisition::AcquiredXOnly(owner) => {
+                    let valid = match session.verify_xonly_scalar(owner) {
+                        Ok(valid) => valid,
+                        Err(error) => break 'operation Err(error),
+                    };
+                    report.validity = Some(valid);
+                    if !valid {
+                        report.restore_cause = Some(crate::values::CustodyCause::InvalidScalar);
+                        break 'operation Ok(());
+                    }
+                    match session.create_keypair(owner, &mut keypair) {
+                        Ok(Some(initialized)) => {
+                            report.created = Some(true);
+                            let extracted = session.extract_xonly(&initialized);
+                            report.extracted = Some(true);
+                            let (encoded, parity) = session.serialize_xonly(extracted);
+                            report.parity = Some(parity);
+                            report.correspondence =
+                                Some(encoded.as_slice() == descriptor.public_data().as_bytes());
+                            report.xonly = Some(encoded);
+                        }
+                        Ok(None) => {
+                            report.created = Some(false);
+                            report.restore_cause = Some(crate::values::CustodyCause::InvalidScalar);
+                        }
+                        Err(error) => break 'operation Err(error),
+                    }
+                }
+                _ => std::process::abort(),
+            }
+            if report.correspondence == Some(false) {
+                report.restore_cause = Some(crate::values::CustodyCause::PublicMismatch);
+            }
+            Ok(())
+        };
+        report.restore_phase = Some(session.state.state);
+        session.destroy();
+        report.ended_before_completion = Some(entry.context.state == ContextState::Ended);
+        operation?;
         Ok(report)
     }
 
@@ -1891,6 +2192,12 @@ mod tests {
         assert_eq!(classify_bip340_sign(-1), None);
         for state in [
             ContextState::Randomized,
+            ContextState::RestoreFullSelected,
+            ContextState::RestoreXOnlySelected,
+            ContextState::RestorePublicRefused,
+            ContextState::RestorePublicValidated,
+            ContextState::RestoreFillRefused,
+            ContextState::RestoreFilled,
             ContextState::ScalarChecked,
             ContextState::PublicRefused,
             ContextState::PublicSerialized,
@@ -1934,15 +2241,39 @@ mod tests {
     /// Pure parser controls cover each returned and unfinished state without a native call.
     /// (´verif:wdguide:custody-native-public-parse-sites´)
     /// (´verif:wdguide:custody-native-bip340-site´)
+    /// (´verif:wdguide:custody-native-restoration-sites´)
     /// ´test:unit:custody-native-public-parse-states´
     #[test]
     fn custody_native_public_parse_states() {
+        assert!(matches!(
+            restoration_selection(ContextState::Randomized, KeyType::FullV1),
+            Some(ContextState::RestoreFullSelected)
+        ));
+        assert!(matches!(
+            restoration_selection(ContextState::Randomized, KeyType::XOnlyV1),
+            Some(ContextState::RestoreXOnlySelected)
+        ));
+        assert!(restoration_selection(ContextState::Live, KeyType::FullV1).is_none());
+        assert!(restoration_selection(ContextState::RestoreFilled, KeyType::XOnlyV1).is_none());
+        assert!(matches!(
+            restoration_fill(ContextState::RestorePublicValidated, true),
+            Some(ContextState::RestoreFilled)
+        ));
+        assert!(matches!(
+            restoration_fill(ContextState::RestorePublicValidated, false),
+            Some(ContextState::RestoreFillRefused)
+        ));
+        assert!(restoration_fill(ContextState::Randomized, true).is_none());
+        assert!(restoration_fill(ContextState::RestoreFillRefused, false).is_none());
         assert!(compressed_prefix_valid(0x02));
         assert!(compressed_prefix_valid(0x03));
         assert!(!compressed_prefix_valid(0x04));
         assert!(!compressed_prefix_valid(0xff));
         assert!(full_parse_entry(ContextState::EcdsaSerialized));
         assert!(full_parse_entry(ContextState::FullControlRefused));
+        assert!(full_parse_entry(ContextState::RestoreFullSelected));
+        assert!(!full_parse_entry(ContextState::RestorePublicRefused));
+        assert!(!full_parse_entry(ContextState::RestorePublicValidated));
         assert!(!full_parse_entry(ContextState::PublicSerialized));
         assert!(!full_parse_entry(ContextState::EcdsaRefused));
         assert!(!full_parse_entry(ContextState::XOnlySerialized));
@@ -1950,6 +2281,9 @@ mod tests {
         assert!(!full_parse_entry(ContextState::FullParseRefused));
         assert!(xonly_parse_entry(ContextState::Bip340Signed));
         assert!(xonly_parse_entry(ContextState::XOnlyControlRefused));
+        assert!(xonly_parse_entry(ContextState::RestoreXOnlySelected));
+        assert!(!xonly_parse_entry(ContextState::RestorePublicRefused));
+        assert!(!xonly_parse_entry(ContextState::RestorePublicValidated));
         assert!(!xonly_parse_entry(ContextState::XOnlySerialized));
         assert!(!xonly_parse_entry(ContextState::Bip340Signing));
         assert!(!xonly_parse_entry(ContextState::Bip340Refused));
@@ -1999,6 +2333,27 @@ mod tests {
                 assert!(classify_public_parse_result(terminal, 0).is_none());
                 assert!(classify_public_parse_result(terminal, 1).is_none());
             }
+        }
+        for entry in [
+            ContextState::RestoreFullSelected,
+            ContextState::RestoreXOnlySelected,
+        ] {
+            assert!(matches!(
+                classify_public_parse_result(entry, 0),
+                Some((ContextState::RestorePublicRefused, false))
+            ));
+            assert!(matches!(
+                classify_public_parse_result(entry, 1),
+                Some((ContextState::RestorePublicValidated, true))
+            ));
+            assert!(classify_public_parse_result(entry, 2).is_none());
+        }
+        for state in [
+            ContextState::RestorePublicRefused,
+            ContextState::RestorePublicValidated,
+        ] {
+            assert!(classify_public_parse_result(state, 0).is_none());
+            assert!(classify_public_parse_result(state, 1).is_none());
         }
         for state in [ContextState::FullParsing, ContextState::XOnlyParsing] {
             assert!(!context_state_can_destroy(state));

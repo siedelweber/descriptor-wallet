@@ -194,6 +194,15 @@
 //! fn consume(_: KeypairIn<'_>) {}
 //! fn twice(loan: KeypairIn<'_>) { consume(loan); consume(loan); }
 //! ```
+//!
+//! Restoration keeps the Full and XOnly scalar roles distinct
+//! (´verif:wdguide:custody-native-restoration-sites´).
+//!
+//! ```compile_fail,E0308
+//! use wallet_secret_memory::wallet_key::{FullScalar, XOnlyScalar};
+//! fn full(_: &FullScalar) {}
+//! fn interchange(owner: &XOnlyScalar) { full(owner); }
+//! ```
 
 #[allow(
     dead_code,
