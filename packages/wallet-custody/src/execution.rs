@@ -165,6 +165,9 @@ enum ContextState {
     XOnlyExtracted,
     XOnlySerializing,
     XOnlySerialized,
+    Bip340Signing,
+    Bip340Signed,
+    Bip340Refused,
     XOnlyParsing,
     XOnlyControlRefused,
     XOnlyParseRefused,
@@ -184,6 +187,8 @@ fn context_state_can_destroy(state: ContextState) -> bool {
             | ContextState::EcdsaSerialized
             | ContextState::KeypairRefused
             | ContextState::XOnlySerialized
+            | ContextState::Bip340Signed
+            | ContextState::Bip340Refused
             | ContextState::FullControlRefused
             | ContextState::XOnlyControlRefused
             | ContextState::FullParseRefused
@@ -288,6 +293,18 @@ fn ecdsa_sign_entry(state: ContextState) -> bool {
 
 fn ecdsa_serialize_entry(state: ContextState) -> bool {
     state == ContextState::EcdsaSigned
+}
+
+fn bip340_sign_entry(state: ContextState) -> bool {
+    state == ContextState::XOnlySerialized
+}
+
+fn classify_bip340_sign(result: c_int) -> Option<bool> {
+    match result {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 fn extracted_xonly_complete(result: c_int, parity: c_int) -> bool {
@@ -446,7 +463,7 @@ impl<'a> ContextSession<'a> {
     }
 
     #[expect(unsafe_code, reason = "owned protected keypair public extraction")]
-    fn extract_xonly(&mut self, initialized: InitializedKeypair<'_, '_>) -> ExtractedXOnly {
+    fn extract_xonly(&mut self, initialized: &InitializedKeypair<'_, '_>) -> ExtractedXOnly {
         if self.state.state != ContextState::KeypairCreated {
             std::process::abort();
         }
@@ -494,6 +511,43 @@ impl<'a> ContextSession<'a> {
         }
         self.state.state = ContextState::XOnlySerialized;
         (public, extracted.parity)
+    }
+
+    // No caller until the executing test extension (´verif:wdguide:custody-native-bip340´).
+    #[expect(dead_code, reason = "joined before its executing test extension")]
+    #[expect(unsafe_code, reason = "owned protected BIP-340 signing")]
+    fn sign_bip340(
+        &mut self,
+        initialized: InitializedKeypair<'_, '_>,
+        message: &[u8; 32],
+        auxiliary: Bip340AuxIn<'_>,
+    ) -> Option<[u8; 64]> {
+        if !bip340_sign_entry(self.state.state) || self.context.is_none() {
+            std::process::abort();
+        }
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let context = handle.input();
+        let keypair = initialized.slot.input();
+        let message = message.as_ptr();
+        let mut signature = [0xffu8; 64];
+        let output = signature.as_mut_ptr();
+        self.state.state = ContextState::Bip340Signing;
+        // SAFETY: The sole construction caller ReservationBatch::exercise_contexts supplies InitializedKeypair only after result 1 of this XOnly path's protected keypair creation, retains its unchanged slot through successful public extraction and serialization, and retains this session's successfully created and randomized proper context in the current process with unchanged callbacks. context is borrowed through NativeContext::input; keypair is the non-null aligned KeypairIn from that exact initialized readable protected slot, with no intervening mutation. auxiliary is the fresh non-null readable 32-byte protected Bip340AuxIn consumed from this workspace's SigningAuxIn::into_bip340. message is the complete initialized public 32-byte array; output is a distinct non-null writable initialized 64-byte array. All regions remain backed and disjoint, with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is Bip340Signing; C retains no pointer and the protected owners remain retained until actual ending and context destruction. Only result 1 permits returning the public output and records Bip340Signed; result 0 discards output unread and records destroy-only Bip340Refused without retry. Any other result aborts. All loans, including the initialization proof and keypair slot, end before context destruction, and workspace completion remains the keypair's erasure owner. Declaration and selected archive agreement, the without-VERIFY build, fixed context-aware nonce policy, all-return residue account and independently examined non-returning default callbacks precede execution. No production signature permission follows.
+        // (´cav:wdguide:custody-native-bip340-sign´)
+        let result = unsafe { schnorrsig_sign32(context, output, message, keypair, auxiliary) };
+        match classify_bip340_sign(result) {
+            Some(true) => {
+                self.state.state = ContextState::Bip340Signed;
+                Some(signature)
+            }
+            Some(false) => {
+                self.state.state = ContextState::Bip340Refused;
+                None
+            }
+            None => std::process::abort(),
+        }
     }
 
     #[expect(unsafe_code, reason = "owned protected public key creation")]
@@ -975,7 +1029,7 @@ impl ReservationBatch {
                                 match session.create_keypair(owner, &mut keypair) {
                                     Ok(Some(initialized)) => {
                                         report.created = Some(true);
-                                        let extracted = session.extract_xonly(initialized);
+                                        let extracted = session.extract_xonly(&initialized);
                                         report.extracted = Some(true);
                                         let (public, parity) = session.serialize_xonly(extracted);
                                         let control = [0xff; 32];
@@ -1768,6 +1822,7 @@ mod tests {
     /// (´verif:wdguide:custody-native-full-public-sites´)
     /// (´verif:wdguide:custody-native-xonly-sites´)
     /// (´verif:wdguide:custody-native-ecdsa-sites´)
+    /// (´verif:wdguide:custody-native-bip340-site´)
     /// ´test:unit:custody-native-full-public-results´
     #[test]
     fn custody_native_full_public_results() {
@@ -1798,6 +1853,14 @@ mod tests {
         assert!(ecdsa_serialize_entry(ContextState::EcdsaSigned));
         assert!(!ecdsa_serialize_entry(ContextState::EcdsaRefused));
         assert!(!ecdsa_serialize_entry(ContextState::EcdsaSerialized));
+        assert!(bip340_sign_entry(ContextState::XOnlySerialized));
+        assert!(!bip340_sign_entry(ContextState::KeypairRefused));
+        assert!(!bip340_sign_entry(ContextState::Bip340Refused));
+        assert!(!bip340_sign_entry(ContextState::Bip340Signed));
+        assert_eq!(classify_bip340_sign(0), Some(false));
+        assert_eq!(classify_bip340_sign(1), Some(true));
+        assert_eq!(classify_bip340_sign(2), None);
+        assert_eq!(classify_bip340_sign(-1), None);
         for state in [
             ContextState::Randomized,
             ContextState::ScalarChecked,
@@ -1807,6 +1870,8 @@ mod tests {
             ContextState::EcdsaSerialized,
             ContextState::KeypairRefused,
             ContextState::XOnlySerialized,
+            ContextState::Bip340Refused,
+            ContextState::Bip340Signed,
         ] {
             assert!(context_state_can_destroy(state));
             assert!(!context_state_can_complete(state));
@@ -1827,6 +1892,7 @@ mod tests {
             ContextState::XOnlyExtracting,
             ContextState::XOnlyExtracted,
             ContextState::XOnlySerializing,
+            ContextState::Bip340Signing,
         ] {
             assert!(!context_state_can_destroy(state));
             assert!(!context_state_can_complete(state));
@@ -1839,6 +1905,7 @@ mod tests {
 
     /// Pure parser controls cover each returned and unfinished state without a native call.
     /// (´verif:wdguide:custody-native-public-parse-sites´)
+    /// (´verif:wdguide:custody-native-bip340-site´)
     /// ´test:unit:custody-native-public-parse-states´
     #[test]
     fn custody_native_public_parse_states() {
@@ -1855,6 +1922,9 @@ mod tests {
         assert!(!full_parse_entry(ContextState::FullParseRefused));
         assert!(xonly_parse_entry(ContextState::XOnlySerialized));
         assert!(xonly_parse_entry(ContextState::XOnlyControlRefused));
+        assert!(!xonly_parse_entry(ContextState::Bip340Signing));
+        assert!(!xonly_parse_entry(ContextState::Bip340Signed));
+        assert!(!xonly_parse_entry(ContextState::Bip340Refused));
         assert!(!xonly_parse_entry(ContextState::PublicSerialized));
         assert!(!xonly_parse_entry(ContextState::XOnlyParsed));
         assert!(!xonly_parse_entry(ContextState::XOnlyParseRefused));
