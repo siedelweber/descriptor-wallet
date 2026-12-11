@@ -679,23 +679,10 @@ impl ScalarConstruction {
         match &self.scalar {
             ScalarAcquisition::AcquiredFull(owner) => self
                 .batch
-                .exercise_contexts(Some(ConstructionScalarRef::Full(owner)), false),
+                .exercise_contexts(Some(ConstructionScalarRef::Full(owner))),
             ScalarAcquisition::AcquiredXOnly(owner) => self
                 .batch
-                .exercise_contexts(Some(ConstructionScalarRef::XOnly(owner)), false),
-            _ => Ok(PublicConstruction::default()),
-        }
-    }
-
-    #[cfg(test)]
-    fn exercise_public_parse(&mut self) -> Result<PublicConstruction, Error> {
-        match &self.scalar {
-            ScalarAcquisition::AcquiredFull(owner) => self
-                .batch
-                .exercise_contexts(Some(ConstructionScalarRef::Full(owner)), true),
-            ScalarAcquisition::AcquiredXOnly(owner) => self
-                .batch
-                .exercise_contexts(Some(ConstructionScalarRef::XOnly(owner)), true),
+                .exercise_contexts(Some(ConstructionScalarRef::XOnly(owner))),
             _ => Ok(PublicConstruction::default()),
         }
     }
@@ -791,15 +778,11 @@ impl ReservationBatch {
     fn exercise_contexts(
         &mut self,
         scalar: Option<ConstructionScalarRef<'_>>,
-        parse_public: bool,
     ) -> Result<PublicConstruction, Error> {
         if self.cause.is_some() {
             return Ok(PublicConstruction::default());
         }
         if scalar.is_some() && self.workspaces.len() != 1 {
-            std::process::abort();
-        }
-        if parse_public && scalar.is_none() {
             std::process::abort();
         }
         let mut report = PublicConstruction::default();
@@ -858,13 +841,11 @@ impl ReservationBatch {
                                     Ok(Some(created)) => {
                                         report.created = Some(true);
                                         let compressed = session.serialize_public(created);
-                                        if parse_public {
-                                            let mut control = [0xff; 33];
-                                            control[0] = 0x02;
-                                            report.control_refused =
-                                                Some(!session.parse_full(&control));
-                                            report.parsed = Some(session.parse_full(&compressed));
-                                        }
+                                        let mut control = [0xff; 33];
+                                        control[0] = 0x02;
+                                        report.control_refused =
+                                            Some(!session.parse_full(&control));
+                                        report.parsed = Some(session.parse_full(&compressed));
                                         report.compressed = Some(compressed);
                                     }
                                     Ok(None) => report.created = Some(false),
@@ -878,12 +859,10 @@ impl ReservationBatch {
                                         let extracted = session.extract_xonly(initialized);
                                         report.extracted = Some(true);
                                         let (public, parity) = session.serialize_xonly(extracted);
-                                        if parse_public {
-                                            let control = [0xff; 32];
-                                            report.control_refused =
-                                                Some(!session.parse_xonly(&control));
-                                            report.parsed = Some(session.parse_xonly(&public));
-                                        }
+                                        let control = [0xff; 32];
+                                        report.control_refused =
+                                            Some(!session.parse_xonly(&control));
+                                        report.parsed = Some(session.parse_xonly(&public));
                                         report.xonly = Some(public);
                                         report.parity = Some(parity);
                                     }
@@ -1277,7 +1256,7 @@ mod tests {
             println!("custody context entered: {case}");
             std::io::stdout().flush().unwrap();
             if case == "ordinary" {
-                assert!(batch.exercise_contexts(None, false).is_ok());
+                assert!(batch.exercise_contexts(None).is_ok());
                 assert!(
                     batch
                         .workspaces
@@ -1300,7 +1279,7 @@ mod tests {
                 }
                 println!("custody context completed: {case}");
             } else if case == "forget-after-live" || case == "forget-after-randomized" {
-                assert!(batch.exercise_contexts(None, false).is_ok());
+                assert!(batch.exercise_contexts(None).is_ok());
                 assert!(
                     batch.workspaces[0].context.state
                         == if case == "forget-after-live" {
@@ -1314,7 +1293,7 @@ mod tests {
                 let _ = batch.complete();
                 println!("custody context continued: {case}");
             } else {
-                let _ = batch.exercise_contexts(None, false);
+                let _ = batch.exercise_contexts(None);
                 println!("custody context continued: {case}");
             }
         })
@@ -1473,7 +1452,7 @@ mod tests {
         );
     }
 
-    /// One protected scalar reaches the bounded full-public construction path.
+    /// One protected scalar reaches full-public construction and both parser controls.
     /// (´verif:wdguide:custody-native-full-public´)
     /// (´verif:wdguide:custody-native-public-parse´)
     /// ´test:unit:custody-native-full-public´
@@ -1481,7 +1460,6 @@ mod tests {
     #[test]
     fn custody_native_full_public() {
         if std::env::var("CUSTODY_SCALAR_CASE").is_ok() {
-            let parse_public = std::env::var("CUSTODY_PUBLIC_PARSE").is_ok();
             let budget: usize = std::env::var("CUSTODY_SCALAR_BUDGET")
                 .unwrap()
                 .parse()
@@ -1501,11 +1479,7 @@ mod tests {
                     ScalarAcquisition::NotAttempted
                 };
                 let mut construction = ScalarConstruction { batch, scalar };
-                let public = if parse_public {
-                    construction.exercise_public_parse()
-                } else {
-                    construction.exercise()
-                };
+                let public = construction.exercise();
                 let ended = construction
                     .batch
                     .workspaces
@@ -1536,10 +1510,8 @@ mod tests {
                 let public = ending.public.unwrap();
                 assert_eq!(public.validity, Some(true));
                 assert_eq!(public.created, Some(true));
-                if parse_public {
-                    assert_eq!(public.control_refused, Some(true));
-                    assert_eq!(public.parsed, Some(true));
-                }
+                assert_eq!(public.control_refused, Some(true));
+                assert_eq!(public.parsed, Some(true));
                 let compressed = public.compressed.unwrap();
                 assert!(matches!(compressed[0], 0x02 | 0x03));
                 println!("custody full public case finished: ordinary");
@@ -1562,7 +1534,7 @@ mod tests {
         ));
     }
 
-    /// One protected x-only scalar reaches keypair creation and public extraction.
+    /// One protected x-only scalar reaches keypair extraction and both parser controls.
     /// (´verif:wdguide:custody-native-xonly´)
     /// (´verif:wdguide:custody-native-public-parse´)
     /// ´test:unit:custody-native-xonly´
@@ -1570,7 +1542,6 @@ mod tests {
     #[test]
     fn custody_native_xonly() {
         if std::env::var("CUSTODY_XONLY_CASE").is_ok() {
-            let parse_public = std::env::var("CUSTODY_PUBLIC_PARSE").is_ok();
             let budget: usize = std::env::var("CUSTODY_XONLY_BUDGET")
                 .unwrap()
                 .parse()
@@ -1590,11 +1561,7 @@ mod tests {
                     ScalarAcquisition::NotAttempted
                 };
                 let mut construction = ScalarConstruction { batch, scalar };
-                let public = if parse_public {
-                    construction.exercise_public_parse()
-                } else {
-                    construction.exercise()
-                };
+                let public = construction.exercise();
                 let ended = construction
                     .batch
                     .workspaces
@@ -1625,10 +1592,8 @@ mod tests {
                 let public = ending.public.unwrap();
                 assert_eq!(public.validity, Some(true));
                 assert_eq!(public.created, Some(true));
-                if parse_public {
-                    assert_eq!(public.control_refused, Some(true));
-                    assert_eq!(public.parsed, Some(true));
-                }
+                assert_eq!(public.control_refused, Some(true));
+                assert_eq!(public.parsed, Some(true));
                 assert_eq!(public.extracted, Some(true));
                 assert!(public.xonly.is_some());
                 assert!(matches!(public.parity, Some(0 | 1)));
@@ -1655,48 +1620,6 @@ mod tests {
             "custody x-only observed: finished marker, exit 0, page {}, two-page budget {}",
             budget / 2,
             budget
-        );
-    }
-
-    fn public_parse_case(path: &str, case_env: &str, budget_env: &str, marker: &str) {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", path, "--nocapture"])
-            .env(case_env, "ordinary")
-            .env(budget_env, two_page_budget().to_string())
-            .env("CUSTODY_PUBLIC_PARSE", "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(has_marker(&output, marker));
-    }
-
-    /// Full public parsing remains held until its native-call evidence stands.
-    /// (´verif:wdguide:custody-native-public-parse´)
-    /// ´test:unit:custody-native-public-parse-full´
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    #[ignore = "public parser evidence is owed under verif:wdguide:custody-native-public-parse"]
-    fn custody_native_public_parse_full() {
-        public_parse_case(
-            "execution::tests::custody_native_full_public",
-            "CUSTODY_SCALAR_CASE",
-            "CUSTODY_SCALAR_BUDGET",
-            "custody full public case finished: ordinary",
-        );
-    }
-
-    /// X-only public parsing remains held until its native-call evidence stands.
-    /// (´verif:wdguide:custody-native-public-parse´)
-    /// ´test:unit:custody-native-public-parse-xonly´
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    #[ignore = "public parser evidence is owed under verif:wdguide:custody-native-public-parse"]
-    fn custody_native_public_parse_xonly() {
-        public_parse_case(
-            "execution::tests::custody_native_xonly",
-            "CUSTODY_XONLY_CASE",
-            "CUSTODY_XONLY_BUDGET",
-            "custody x-only case finished: ordinary",
         );
     }
 
