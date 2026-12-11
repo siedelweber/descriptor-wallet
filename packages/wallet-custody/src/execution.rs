@@ -1421,7 +1421,6 @@ mod tests {
     /// ´test:unit:custody-native-xonly´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    #[ignore = "x-only native-call evidence is owed under verif:wdguide:custody-native-xonly"]
     fn custody_native_xonly() {
         if std::env::var("CUSTODY_XONLY_CASE").is_ok() {
             let budget: usize = std::env::var("CUSTODY_XONLY_BUDGET")
@@ -1483,18 +1482,24 @@ mod tests {
             .unwrap();
             return;
         }
+        let budget = two_page_budget();
         let output = labelled_child(
             "execution::tests::custody_native_xonly",
             "CUSTODY_XONLY_CASE",
             "ordinary",
             "CUSTODY_XONLY_BUDGET",
-            two_page_budget(),
+            budget,
         );
         assert!(output.status.success(), "{output:?}");
         assert!(has_marker(
             &output,
             "custody x-only case finished: ordinary"
         ));
+        println!(
+            "custody x-only observed: finished marker, exit 0, page {}, two-page budget {}",
+            budget / 2,
+            budget
+        );
     }
 
     /// Pure return controls distinguish the admitted ordinary outcomes from defects.
