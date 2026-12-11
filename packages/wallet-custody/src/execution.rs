@@ -1060,12 +1060,11 @@ mod tests {
         );
     }
 
-    /// One protected construction scalar is checked before either owner completes.
+    /// One protected scalar is checked and its context ends before either owner completes.
     /// (´verif:wdguide:custody-native-scalar-check´)
     /// ´test:unit:custody-native-scalar-check´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    #[ignore = "scalar-check native-call evidence is owed (verif:wdguide:custody-native-scalar-check)"]
     fn custody_native_scalar_check() {
         if std::env::var("CUSTODY_SCALAR_CASE").is_ok() {
             let budget: usize = std::env::var("CUSTODY_SCALAR_BUDGET")
@@ -1088,7 +1087,13 @@ mod tests {
                 };
                 let mut construction = ScalarConstruction { batch, scalar };
                 let validity = construction.exercise();
+                let ended = construction
+                    .batch
+                    .workspaces
+                    .iter()
+                    .all(|entry| entry.context.state == ContextState::Ended);
                 let ending = construction.complete(validity);
+                assert!(ended);
                 assert!(ending.batch.cause.is_none());
                 assert_eq!(ending.batch.source, None);
                 assert!(!ending.batch.unconfirmed);
