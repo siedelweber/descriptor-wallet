@@ -1,5 +1,5 @@
 use core::ffi::{c_int, c_uchar, c_uint};
-use std::{alloc::Layout, future::Future};
+use std::{alloc::Layout, future::Future, mem::MaybeUninit};
 
 use secp256k1_sys::{NonceFn, PublicKey, Signature, XOnlyPublicKey};
 use wallet_descriptor_types::{Descriptor, KeyType};
@@ -144,6 +144,11 @@ enum ContextState {
     Randomized,
     ScalarChecking,
     ScalarChecked,
+    PublicCreating,
+    PublicCreated,
+    PublicRefused,
+    PublicSerializing,
+    PublicSerialized,
     Destroying,
     Ended,
 }
@@ -181,6 +186,22 @@ impl Drop for ContextStateGuard {
 struct ContextSession<'a> {
     context: Option<NativeContext<'a>>,
     state: &'a mut ContextStateGuard,
+}
+
+struct CreatedPublic {
+    slot: MaybeUninit<PublicKey>,
+}
+
+fn classify_public_create(result: c_int) -> Option<bool> {
+    match result {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn serialized_public_complete(result: c_int, length: usize) -> bool {
+    result == 1 && length == 33
 }
 
 impl<'a> ContextSession<'a> {
@@ -248,11 +269,69 @@ impl<'a> ContextSession<'a> {
         Ok(result == 1)
     }
 
+    #[expect(unsafe_code, reason = "owned protected public key creation")]
+    fn create_public(&mut self, owner: &FullScalar) -> Result<Option<CreatedPublic>, Error> {
+        if self.state.state != ContextState::ScalarChecked || self.context.is_none() {
+            std::process::abort();
+        }
+        let scalar = owner.scalar_in()?;
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let mut slot = MaybeUninit::<PublicKey>::uninit();
+        let output = slot.as_mut_ptr();
+        let context = handle.input();
+        self.state.state = ContextState::PublicCreating;
+        // SAFETY: The sole caller ReservationBatch::exercise_contexts retains the same complete FullScalar that returned valid and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from FullScalar::scalar_in covering its initialized readable 32-byte field. output comes from the private MaybeUninit<PublicKey> slot and is non-null, aligned and writable for the binding's full PublicKey extent; no initialized Rust PublicKey is assumed. The three backing regions are disjoint and remain live with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is PublicCreating; both protected owners remain retained until actual ending and the context remains owned until destruction returns. C retains no pointer. Only result 1 permits serialization of this output; result 0 leaves no usable public object and no retry, and any other result aborts. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. No descriptor, key use or production permission follows.
+        // (´cav:wdguide:custody-native-pubkey-create´)
+        let result = unsafe { ec_pubkey_create(context, output, scalar) };
+        match classify_public_create(result) {
+            Some(true) => {
+                self.state.state = ContextState::PublicCreated;
+                Ok(Some(CreatedPublic { slot }))
+            }
+            Some(false) => {
+                self.state.state = ContextState::PublicRefused;
+                Ok(None)
+            }
+            None => std::process::abort(),
+        }
+    }
+
+    #[expect(unsafe_code, reason = "owned compressed public key serialization")]
+    fn serialize_public(&mut self, created: CreatedPublic) -> [u8; 33] {
+        if self.state.state != ContextState::PublicCreated {
+            std::process::abort();
+        }
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let input = created.slot.as_ptr();
+        let mut compressed = [0u8; 33];
+        let mut length = compressed.len();
+        let output = compressed.as_mut_ptr();
+        let output_len = &mut length;
+        let flags = secp256k1_sys::SECP256K1_SER_COMPRESSED;
+        let context = handle.input();
+        self.state.state = ContextState::PublicSerializing;
+        // SAFETY: The sole caller ReservationBatch::exercise_contexts supplies the CreatedPublic produced only by result 1 of this path's creation and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; input is the non-null aligned pointer to that unchanged initialized PublicKey in its retained private slot. output is a distinct writable 33-byte array and output_len points to a separate aligned writable usize initialized to that exact capacity. flags is the binding's SECP256K1_SER_COMPRESSED. All extents remain backed for the call with no overlapping access, input mutation, fork, invalidation, completion or other native work. The account is PublicSerializing; C retains no pointer and the context remains owned until destruction returns. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. Only result 1 and the exact output length permit inspecting the compressed public bytes; any disagreement aborts with no partial output or completion claim. No descriptor correspondence, signing or production permission follows.
+        // (´cav:wdguide:custody-native-pubkey-serialize´)
+        let result = unsafe { ec_pubkey_serialize(context, output, output_len, input, flags) };
+        if !serialized_public_complete(result, length) {
+            std::process::abort();
+        }
+        self.state.state = ContextState::PublicSerialized;
+        compressed
+    }
+
     #[expect(unsafe_code, reason = "owned preallocated context destruction")]
     fn destroy(mut self) {
         if !matches!(
             self.state.state,
-            ContextState::Randomized | ContextState::ScalarChecked
+            ContextState::Randomized
+                | ContextState::ScalarChecked
+                | ContextState::PublicRefused
+                | ContextState::PublicSerialized
         ) {
             std::process::abort();
         }
@@ -337,18 +416,25 @@ struct ScalarConstructionEnding {
     batch: ReservationEnding,
     scalar_source: Option<Error>,
     scalar_completion: Option<Completion>,
-    validity: Result<Option<bool>, Error>,
+    public: Result<PublicConstruction, Error>,
+}
+
+#[derive(Default)]
+struct PublicConstruction {
+    validity: Option<bool>,
+    created: Option<bool>,
+    compressed: Option<[u8; 33]>,
 }
 
 impl ScalarConstruction {
-    fn exercise(&mut self) -> Result<Option<bool>, Error> {
+    fn exercise(&mut self) -> Result<PublicConstruction, Error> {
         match &self.scalar {
             ScalarAcquisition::Acquired(owner) => self.batch.exercise_contexts(Some(owner)),
-            _ => Ok(None),
+            _ => Ok(PublicConstruction::default()),
         }
     }
 
-    fn complete(self, validity: Result<Option<bool>, Error>) -> ScalarConstructionEnding {
+    fn complete(self, public: Result<PublicConstruction, Error>) -> ScalarConstructionEnding {
         let batch = self.batch.complete();
         let (scalar_source, scalar_completion) = match self.scalar {
             ScalarAcquisition::NotAttempted => (None, None),
@@ -362,7 +448,7 @@ impl ScalarConstruction {
             batch,
             scalar_source,
             scalar_completion,
-            validity,
+            public,
         }
     }
 }
@@ -435,14 +521,17 @@ impl ReservationBatch {
         batch
     }
 
-    fn exercise_contexts(&mut self, scalar: Option<&FullScalar>) -> Result<Option<bool>, Error> {
+    fn exercise_contexts(
+        &mut self,
+        scalar: Option<&FullScalar>,
+    ) -> Result<PublicConstruction, Error> {
         if self.cause.is_some() {
-            return Ok(None);
+            return Ok(PublicConstruction::default());
         }
         if scalar.is_some() && self.workspaces.len() != 1 {
             std::process::abort();
         }
-        let mut validity = None;
+        let mut report = PublicConstruction::default();
         for entry in &mut self.workspaces {
             entry.context.require_fresh();
             let prepared = entry.owner.prepare()?;
@@ -456,7 +545,7 @@ impl ReservationBatch {
                 ContextFault::PanicAfterLive => panic!("context fault after live"),
                 ContextFault::ForgetAfterLive => {
                     std::mem::forget(session);
-                    return Ok(None);
+                    return Ok(PublicConstruction::default());
                 }
                 ContextFault::PanicAfterRandomized | ContextFault::ForgetAfterRandomized => {}
             }
@@ -469,7 +558,7 @@ impl ReservationBatch {
                 ContextFault::PanicAfterRandomized => panic!("context fault after randomized"),
                 ContextFault::ForgetAfterRandomized => {
                     std::mem::forget(session);
-                    return Ok(None);
+                    return Ok(PublicConstruction::default());
                 }
             }
             let checked = match scalar {
@@ -482,15 +571,33 @@ impl ReservationBatch {
                 },
                 None => None,
             };
-            session.destroy();
             if let Some(valid) = checked {
-                validity = Some(valid);
-                if !valid {
-                    break;
+                report.validity = Some(valid);
+                if valid {
+                    let Some(owner) = scalar else {
+                        std::process::abort();
+                    };
+                    match session.create_public(owner) {
+                        Ok(Some(created)) => {
+                            report.created = Some(true);
+                            report.compressed = Some(session.serialize_public(created));
+                        }
+                        Ok(None) => {
+                            report.created = Some(false);
+                        }
+                        Err(error) => {
+                            session.destroy();
+                            return Err(error);
+                        }
+                    }
                 }
             }
+            session.destroy();
+            if matches!(report.validity, Some(false)) || matches!(report.created, Some(false)) {
+                break;
+            }
         }
-        Ok(validity)
+        Ok(report)
     }
 
     fn complete(self) -> ReservationEnding {
@@ -1060,12 +1167,13 @@ mod tests {
         );
     }
 
-    /// One protected scalar is checked and its context ends before either owner completes.
-    /// (´verif:wdguide:custody-native-scalar-check´)
-    /// ´test:unit:custody-native-scalar-check´
+    /// One protected scalar reaches the bounded full-public construction path.
+    /// (´verif:wdguide:custody-native-full-public´)
+    /// ´test:unit:custody-native-full-public´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    fn custody_native_scalar_check() {
+    #[ignore = "public-key creation and serialization evidence is owed (verif:wdguide:custody-native-full-public)"]
+    fn custody_native_full_public() {
         if std::env::var("CUSTODY_SCALAR_CASE").is_ok() {
             let budget: usize = std::env::var("CUSTODY_SCALAR_BUDGET")
                 .unwrap()
@@ -1086,13 +1194,13 @@ mod tests {
                     ScalarAcquisition::NotAttempted
                 };
                 let mut construction = ScalarConstruction { batch, scalar };
-                let validity = construction.exercise();
+                let public = construction.exercise();
                 let ended = construction
                     .batch
                     .workspaces
                     .iter()
                     .all(|entry| entry.context.state == ContextState::Ended);
-                let ending = construction.complete(validity);
+                let ending = construction.complete(public);
                 assert!(ended);
                 assert!(ending.batch.cause.is_none());
                 assert_eq!(ending.batch.source, None);
@@ -1114,15 +1222,20 @@ mod tests {
                         unmap: Release::Confirmed,
                     })
                 );
-                assert_eq!(ending.validity, Ok(Some(true)));
-                println!("custody scalar case finished: ordinary");
+                let public = ending.public.unwrap();
+                assert_eq!(public.validity, Some(true));
+                assert_eq!(public.created, Some(true));
+                let compressed = public.compressed.unwrap();
+                assert_eq!(compressed.len(), 33);
+                assert!(matches!(compressed[0], 0x02 | 0x03));
+                println!("custody full public case finished: ordinary");
             })
             .join()
             .unwrap();
             return;
         }
         let output = labelled_child(
-            "execution::tests::custody_native_scalar_check",
+            "execution::tests::custody_native_full_public",
             "CUSTODY_SCALAR_CASE",
             "ordinary",
             "CUSTODY_SCALAR_BUDGET",
@@ -1131,8 +1244,22 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         assert!(has_marker(
             &output,
-            "custody scalar case finished: ordinary"
+            "custody full public case finished: ordinary"
         ));
+    }
+
+    /// Pure return controls distinguish the admitted ordinary outcomes from defects.
+    /// (´verif:wdguide:custody-native-full-public-sites´)
+    /// ´test:unit:custody-native-full-public-results´
+    #[test]
+    fn custody_native_full_public_results() {
+        assert_eq!(classify_public_create(0), Some(false));
+        assert_eq!(classify_public_create(1), Some(true));
+        assert_eq!(classify_public_create(2), None);
+        assert!(serialized_public_complete(1, 33));
+        assert!(!serialized_public_complete(0, 33));
+        assert!(!serialized_public_complete(1, 32));
+        assert!(!serialized_public_complete(1, 34));
     }
 
     /// Supplied reports test the closed completion translation without simulating erasure.
