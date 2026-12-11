@@ -301,7 +301,7 @@ fn compressed_prefix_valid(prefix: u8) -> bool {
 fn full_parse_entry(state: ContextState) -> bool {
     matches!(
         state,
-        ContextState::PublicSerialized | ContextState::FullControlRefused
+        ContextState::EcdsaSerialized | ContextState::FullControlRefused
     )
 }
 
@@ -317,7 +317,7 @@ fn classify_public_parse_result(
     result: c_int,
 ) -> Option<(ContextState, bool)> {
     match (entry, result) {
-        (ContextState::PublicSerialized, 0) => Some((ContextState::FullControlRefused, false)),
+        (ContextState::EcdsaSerialized, 0) => Some((ContextState::FullControlRefused, false)),
         (ContextState::FullControlRefused, 0) => Some((ContextState::FullParseRefused, false)),
         (ContextState::FullControlRefused, 1) => Some((ContextState::FullParsed, true)),
         (ContextState::XOnlySerialized, 0) => Some((ContextState::XOnlyControlRefused, false)),
@@ -562,8 +562,6 @@ impl<'a> ContextSession<'a> {
         nonce
     }
 
-    // No caller until the executing test extension (´verif:wdguide:custody-native-ecdsa´).
-    #[expect(dead_code, reason = "joined before its executing test extension")]
     #[expect(unsafe_code, reason = "owned protected ECDSA signing")]
     fn sign_ecdsa(
         &mut self,
@@ -600,8 +598,6 @@ impl<'a> ContextSession<'a> {
         }
     }
 
-    // No caller until the executing test extension (´verif:wdguide:custody-native-ecdsa´).
-    #[expect(dead_code, reason = "joined before its executing test extension")]
     #[expect(unsafe_code, reason = "owned compact ECDSA serialization")]
     fn serialize_ecdsa(&mut self, signed: SignedEcdsa) -> [u8; 64] {
         if !ecdsa_serialize_entry(self.state.state) {
@@ -632,7 +628,7 @@ impl<'a> ContextSession<'a> {
             std::process::abort();
         }
         if !compressed_prefix_valid(encoded[0]) {
-            if entry == ContextState::PublicSerialized {
+            if entry == ContextState::EcdsaSerialized {
                 std::process::abort();
             }
             self.state.state = ContextState::FullParseRefused;
@@ -776,6 +772,8 @@ struct PublicConstruction {
     validity: Option<bool>,
     created: Option<bool>,
     compressed: Option<[u8; 33]>,
+    signed: Option<bool>,
+    compact: Option<[u8; 64]>,
     extracted: Option<bool>,
     xonly: Option<[u8; 32]>,
     parity: Option<c_int>,
@@ -899,7 +897,7 @@ impl ReservationBatch {
             entry.context.require_fresh();
             let prepared = entry.owner.prepare()?;
             let (allocation, seed, auxiliary, keypair) = prepared.into_parts();
-            let _ = auxiliary;
+            let mut auxiliary = Some(auxiliary);
             let mut session = ContextSession::new(&mut entry.context);
             session.create(allocation);
             #[cfg(test)]
@@ -950,12 +948,24 @@ impl ReservationBatch {
                                     Ok(Some(created)) => {
                                         report.created = Some(true);
                                         let compressed = session.serialize_public(created);
-                                        let mut control = [0xff; 33];
-                                        control[0] = 0x02;
-                                        report.control_refused =
-                                            Some(!session.parse_full(&control));
-                                        report.parsed = Some(session.parse_full(&compressed));
                                         report.compressed = Some(compressed);
+                                        let message = [0x42; 32];
+                                        let additional = auxiliary.take().unwrap().into_ecdsa();
+                                        match session.sign_ecdsa(owner, &message, additional) {
+                                            Ok(Some(signed)) => {
+                                                report.signed = Some(true);
+                                                report.compact =
+                                                    Some(session.serialize_ecdsa(signed));
+                                                let mut control = [0xff; 33];
+                                                control[0] = 0x02;
+                                                report.control_refused =
+                                                    Some(!session.parse_full(&control));
+                                                report.parsed =
+                                                    Some(session.parse_full(&compressed));
+                                            }
+                                            Ok(None) => report.signed = Some(false),
+                                            Err(error) => break 'operation Err(error),
+                                        }
                                     }
                                     Ok(None) => report.created = Some(false),
                                     Err(error) => break 'operation Err(error),
@@ -987,7 +997,10 @@ impl ReservationBatch {
             };
             session.destroy();
             operation?;
-            if matches!(report.validity, Some(false)) || matches!(report.created, Some(false)) {
+            if matches!(report.validity, Some(false))
+                || matches!(report.created, Some(false))
+                || matches!(report.signed, Some(false))
+            {
                 break;
             }
         }
@@ -1561,9 +1574,10 @@ mod tests {
         );
     }
 
-    /// One protected scalar reaches full-public construction and both parser controls.
+    /// One protected scalar signs the fixed message before both full-public parser controls.
     /// (´verif:wdguide:custody-native-full-public´)
     /// (´verif:wdguide:custody-native-public-parse´)
+    /// (´verif:wdguide:custody-native-ecdsa´)
     /// ´test:unit:custody-native-full-public´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
@@ -1619,10 +1633,28 @@ mod tests {
                 let public = ending.public.unwrap();
                 assert_eq!(public.validity, Some(true));
                 assert_eq!(public.created, Some(true));
+                assert_eq!(public.signed, Some(true));
                 assert_eq!(public.control_refused, Some(true));
                 assert_eq!(public.parsed, Some(true));
                 let compressed = public.compressed.unwrap();
                 assert!(matches!(compressed[0], 0x02 | 0x03));
+                let compact = public.compact.unwrap();
+                let r: [u8; 32] = compact[..32].try_into().unwrap();
+                let s: [u8; 32] = compact[32..].try_into().unwrap();
+                let mut one = [0u8; 32];
+                one[31] = 1;
+                let n_minus_one = [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2,
+                    0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x40,
+                ];
+                let half_n = [
+                    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9,
+                    0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+                ];
+                assert!(one <= r && r <= n_minus_one);
+                assert!(one <= s && s <= half_n);
                 println!("custody full public case finished: ordinary");
             })
             .join()
@@ -1814,8 +1846,10 @@ mod tests {
         assert!(compressed_prefix_valid(0x03));
         assert!(!compressed_prefix_valid(0x04));
         assert!(!compressed_prefix_valid(0xff));
-        assert!(full_parse_entry(ContextState::PublicSerialized));
+        assert!(full_parse_entry(ContextState::EcdsaSerialized));
         assert!(full_parse_entry(ContextState::FullControlRefused));
+        assert!(!full_parse_entry(ContextState::PublicSerialized));
+        assert!(!full_parse_entry(ContextState::EcdsaRefused));
         assert!(!full_parse_entry(ContextState::XOnlySerialized));
         assert!(!full_parse_entry(ContextState::FullParsed));
         assert!(!full_parse_entry(ContextState::FullParseRefused));
@@ -1826,7 +1860,7 @@ mod tests {
         assert!(!xonly_parse_entry(ContextState::XOnlyParseRefused));
         for (entry, expected) in [
             (
-                ContextState::PublicSerialized,
+                ContextState::EcdsaSerialized,
                 ContextState::FullControlRefused,
             ),
             (
