@@ -9,7 +9,7 @@ use wallet_secret_memory::{
     wallet_key::{
         AcquisitionFailure, Bip340AuxIn, Completion, ContextAllocation, ContextIn, ContextInOut,
         ContextSeedIn, EcdsaAdditionalIn, FullScalar, KeyProtection, KeypairIn, KeypairOut,
-        NativeContext, NativeLayout, Release, ScalarIn, ScalarInbound, ScalarOutbound,
+        KeypairSlot, NativeContext, NativeLayout, Release, ScalarIn, ScalarInbound, ScalarOutbound,
         TransferReport, WalletWorkspace, XOnlyScalar,
     },
 };
@@ -149,8 +149,31 @@ enum ContextState {
     PublicRefused,
     PublicSerializing,
     PublicSerialized,
+    KeypairCreating,
+    KeypairCreated,
+    KeypairRefused,
+    XOnlyExtracting,
+    XOnlyExtracted,
+    XOnlySerializing,
+    XOnlySerialized,
     Destroying,
     Ended,
+}
+
+fn context_state_can_destroy(state: ContextState) -> bool {
+    matches!(
+        state,
+        ContextState::Randomized
+            | ContextState::ScalarChecked
+            | ContextState::PublicRefused
+            | ContextState::PublicSerialized
+            | ContextState::KeypairRefused
+            | ContextState::XOnlySerialized
+    )
+}
+
+fn context_state_can_complete(state: ContextState) -> bool {
+    matches!(state, ContextState::Fresh | ContextState::Ended)
 }
 
 struct ContextStateGuard {
@@ -171,7 +194,7 @@ impl ContextStateGuard {
     }
 
     fn require_ended(&self) {
-        if !matches!(self.state, ContextState::Fresh | ContextState::Ended) {
+        if !context_state_can_complete(self.state) {
             std::process::abort();
         }
     }
@@ -192,6 +215,20 @@ struct CreatedPublic {
     slot: MaybeUninit<PublicKey>,
 }
 
+struct InitializedKeypair<'a, 'b> {
+    slot: &'a KeypairSlot<'b>,
+}
+
+struct ExtractedXOnly {
+    slot: MaybeUninit<XOnlyPublicKey>,
+    parity: c_int,
+}
+
+enum ConstructionScalarRef<'a> {
+    Full(&'a FullScalar),
+    XOnly(&'a XOnlyScalar),
+}
+
 fn classify_public_create(result: c_int) -> Option<bool> {
     match result {
         0 => Some(false),
@@ -202,6 +239,10 @@ fn classify_public_create(result: c_int) -> Option<bool> {
 
 fn serialized_public_complete(result: c_int, length: usize) -> bool {
     result == 1 && length == 33
+}
+
+fn extracted_xonly_complete(result: c_int, parity: c_int) -> bool {
+    result == 1 && matches!(parity, 0 | 1)
 }
 
 impl<'a> ContextSession<'a> {
@@ -269,6 +310,110 @@ impl<'a> ContextSession<'a> {
         Ok(result == 1)
     }
 
+    #[expect(unsafe_code, reason = "owned protected x-only scalar validation")]
+    fn verify_xonly_scalar(&mut self, owner: &XOnlyScalar) -> Result<bool, Error> {
+        if self.state.state != ContextState::Randomized || self.context.is_none() {
+            std::process::abort();
+        }
+        let scalar = owner.scalar_in()?;
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        self.state.state = ContextState::ScalarChecking;
+        let context = handle.input();
+        // SAFETY: The sole caller ReservationBatch::exercise_contexts retains the complete generated XOnlyScalar and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from XOnlyScalar::scalar_in covering the initialized readable 32-byte field. Their protected backing is disjoint and remains live with no mutation, release, fork, conflicting access or other native work throughout the call and loans. The account is ScalarChecking and retains both owners until the call returns; the context remains owned until destruction returns. C retains neither input pointer and writes no caller output buffer. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. Only ordinary 0 or 1 records ScalarChecked; neither result supplies derivation, signing or a live wallet key.
+        // (´cav:wdguide:custody-native-xonly-scalar-check´)
+        let result = unsafe { ec_seckey_verify(context, scalar) };
+        if result != 0 && result != 1 {
+            std::process::abort();
+        }
+        self.state.state = ContextState::ScalarChecked;
+        Ok(result == 1)
+    }
+
+    #[expect(unsafe_code, reason = "owned protected keypair creation")]
+    fn create_keypair<'k, 's>(
+        &mut self,
+        owner: &XOnlyScalar,
+        slot: &'k mut KeypairSlot<'s>,
+    ) -> Result<Option<InitializedKeypair<'k, 's>>, Error> {
+        if self.state.state != ContextState::ScalarChecked || self.context.is_none() {
+            std::process::abort();
+        }
+        let scalar = owner.scalar_in()?;
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let output = slot.output();
+        let context = handle.input();
+        self.state.state = ContextState::KeypairCreating;
+        // SAFETY: The sole caller ReservationBatch::exercise_contexts retains the same complete XOnlyScalar that returned valid and this session's successfully created and randomized proper live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from XOnlyScalar::scalar_in covering its initialized readable 32-byte field. output is the exclusive KeypairOut from this workspace's KeypairSlot, non-null, aligned and writable for the selected native keypair extent. Context, original scalar and keypair regions are disjoint and remain backed with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is KeypairCreating and both protected owners remain retained until actual ending and context destruction. C retains no pointer. Only result 1 authorizes an input loan of this keypair; result 0 yields no usable keypair and no retry, and any other result aborts. The keypair stays in protected storage until accounted workspace erasure. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. No signing or production permission follows.
+        // (´cav:wdguide:custody-native-keypair-create´)
+        let result = unsafe { keypair_create(context, output, scalar) };
+        match classify_public_create(result) {
+            Some(true) => {
+                self.state.state = ContextState::KeypairCreated;
+                Ok(Some(InitializedKeypair { slot }))
+            }
+            Some(false) => {
+                self.state.state = ContextState::KeypairRefused;
+                Ok(None)
+            }
+            None => std::process::abort(),
+        }
+    }
+
+    #[expect(unsafe_code, reason = "owned protected keypair public extraction")]
+    fn extract_xonly(&mut self, initialized: InitializedKeypair<'_, '_>) -> ExtractedXOnly {
+        if self.state.state != ContextState::KeypairCreated {
+            std::process::abort();
+        }
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let keypair = initialized.slot.input();
+        let mut slot = MaybeUninit::<XOnlyPublicKey>::uninit();
+        let output = slot.as_mut_ptr();
+        let mut parity_value: c_int = -1;
+        let parity = &mut parity_value;
+        let context = handle.input();
+        self.state.state = ContextState::XOnlyExtracting;
+        // SAFETY: The sole caller ReservationBatch::exercise_contexts supplies InitializedKeypair only after result 1 of this path's keypair creation and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; keypair is the non-null aligned KeypairIn from the same retained protected slot, initialized by that creation and unmodified since. output is a distinct non-null aligned writable MaybeUninit<XOnlyPublicKey> slot of the binding's full extent; parity points to a separate aligned writable c_int. All regions remain backed and disjoint for the call with no conflicting access, mutation of inputs, fork, invalidation, completion or other native work. The account is XOnlyExtracting; C retains no pointer and the protected keypair and context remain owned through native ending and context destruction. Only result 1 with parity 0 or 1 permits serialization of this public object; any disagreement aborts without output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. No secret extraction, signing or production permission follows.
+        // (´cav:wdguide:custody-native-keypair-xonly´)
+        let result = unsafe { keypair_xonly_pub(context, output, parity, keypair) };
+        if !extracted_xonly_complete(result, parity_value) {
+            std::process::abort();
+        }
+        self.state.state = ContextState::XOnlyExtracted;
+        ExtractedXOnly {
+            slot,
+            parity: parity_value,
+        }
+    }
+
+    #[expect(unsafe_code, reason = "owned x-only public key serialization")]
+    fn serialize_xonly(&mut self, extracted: ExtractedXOnly) -> ([u8; 32], c_int) {
+        if self.state.state != ContextState::XOnlyExtracted {
+            std::process::abort();
+        }
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let input = extracted.slot.as_ptr();
+        let mut public = [0u8; 32];
+        let output = public.as_mut_ptr();
+        let context = handle.input();
+        self.state.state = ContextState::XOnlySerializing;
+        // SAFETY: The sole caller ReservationBatch::exercise_contexts supplies ExtractedXOnly only after result 1 of this path's extraction and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; input is the non-null aligned pointer to that initialized unchanged XOnlyPublicKey in its retained private slot. output is a distinct non-null writable 32-byte array. All extents remain backed and disjoint for the call with no conflicting access, input mutation, fork, invalidation, completion or other native work. The account is XOnlySerializing; C retains no pointer and the context remains owned until destruction returns. Only result 1 permits observing the public bytes; any other result aborts without partial output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. The protected keypair still requires owned workspace completion. No descriptor correspondence, signing or production permission follows.
+        // (´cav:wdguide:custody-native-xonly-serialize´)
+        let result = unsafe { xonly_pubkey_serialize(context, output, input) };
+        if result != 1 {
+            std::process::abort();
+        }
+        self.state.state = ContextState::XOnlySerialized;
+        (public, extracted.parity)
+    }
+
     #[expect(unsafe_code, reason = "owned protected public key creation")]
     fn create_public(&mut self, owner: &FullScalar) -> Result<Option<CreatedPublic>, Error> {
         if self.state.state != ContextState::ScalarChecked || self.context.is_none() {
@@ -326,13 +471,7 @@ impl<'a> ContextSession<'a> {
 
     #[expect(unsafe_code, reason = "owned preallocated context destruction")]
     fn destroy(mut self) {
-        if !matches!(
-            self.state.state,
-            ContextState::Randomized
-                | ContextState::ScalarChecked
-                | ContextState::PublicRefused
-                | ContextState::PublicSerialized
-        ) {
+        if !context_state_can_destroy(self.state.state) {
             std::process::abort();
         }
         self.state.state = ContextState::Destroying;
@@ -402,7 +541,8 @@ struct ReservationEnding {
 enum ScalarAcquisition {
     NotAttempted,
     VerificationFailed(Error),
-    Acquired(FullScalar),
+    AcquiredFull(FullScalar),
+    AcquiredXOnly(XOnlyScalar),
     AcquisitionFailed(AcquisitionFailure),
 }
 
@@ -424,12 +564,20 @@ struct PublicConstruction {
     validity: Option<bool>,
     created: Option<bool>,
     compressed: Option<[u8; 33]>,
+    extracted: Option<bool>,
+    xonly: Option<[u8; 32]>,
+    parity: Option<c_int>,
 }
 
 impl ScalarConstruction {
     fn exercise(&mut self) -> Result<PublicConstruction, Error> {
         match &self.scalar {
-            ScalarAcquisition::Acquired(owner) => self.batch.exercise_contexts(Some(owner)),
+            ScalarAcquisition::AcquiredFull(owner) => self
+                .batch
+                .exercise_contexts(Some(ConstructionScalarRef::Full(owner))),
+            ScalarAcquisition::AcquiredXOnly(owner) => self
+                .batch
+                .exercise_contexts(Some(ConstructionScalarRef::XOnly(owner))),
             _ => Ok(PublicConstruction::default()),
         }
     }
@@ -439,7 +587,8 @@ impl ScalarConstruction {
         let (scalar_source, scalar_completion) = match self.scalar {
             ScalarAcquisition::NotAttempted => (None, None),
             ScalarAcquisition::VerificationFailed(error) => (Some(error), None),
-            ScalarAcquisition::Acquired(owner) => (None, Some(owner.complete())),
+            ScalarAcquisition::AcquiredFull(owner) => (None, Some(owner.complete())),
+            ScalarAcquisition::AcquiredXOnly(owner) => (None, Some(owner.complete())),
             ScalarAcquisition::AcquisitionFailed(owner) => {
                 (Some(owner.cause()), Some(owner.complete()))
             }
@@ -523,7 +672,7 @@ impl ReservationBatch {
 
     fn exercise_contexts(
         &mut self,
-        scalar: Option<&FullScalar>,
+        scalar: Option<ConstructionScalarRef<'_>>,
     ) -> Result<PublicConstruction, Error> {
         if self.cause.is_some() {
             return Ok(PublicConstruction::default());
@@ -536,7 +685,7 @@ impl ReservationBatch {
             entry.context.require_fresh();
             let prepared = entry.owner.prepare()?;
             let (allocation, seed, auxiliary, keypair) = prepared.into_parts();
-            let _ = (auxiliary, keypair);
+            let _ = auxiliary;
             let mut session = ContextSession::new(&mut entry.context);
             session.create(allocation);
             #[cfg(test)]
@@ -561,38 +710,59 @@ impl ReservationBatch {
                     return Ok(PublicConstruction::default());
                 }
             }
-            let checked = match scalar {
-                Some(owner) => match session.verify_scalar(owner) {
-                    Ok(valid) => Some(valid),
-                    Err(error) => {
-                        session.destroy();
-                        return Err(error);
+            let operation: Result<(), Error> = 'operation: {
+                let mut keypair = keypair;
+                let checked = match scalar.as_ref() {
+                    Some(ConstructionScalarRef::Full(owner)) => {
+                        match session.verify_scalar(owner) {
+                            Ok(valid) => Some(valid),
+                            Err(error) => break 'operation Err(error),
+                        }
                     }
-                },
-                None => None,
-            };
-            if let Some(valid) = checked {
-                report.validity = Some(valid);
-                if valid {
-                    let Some(owner) = scalar else {
-                        std::process::abort();
-                    };
-                    match session.create_public(owner) {
-                        Ok(Some(created)) => {
-                            report.created = Some(true);
-                            report.compressed = Some(session.serialize_public(created));
+                    Some(ConstructionScalarRef::XOnly(owner)) => {
+                        match session.verify_xonly_scalar(owner) {
+                            Ok(valid) => Some(valid),
+                            Err(error) => break 'operation Err(error),
                         }
-                        Ok(None) => {
-                            report.created = Some(false);
-                        }
-                        Err(error) => {
-                            session.destroy();
-                            return Err(error);
+                    }
+                    None => None,
+                };
+                if let Some(valid) = checked {
+                    report.validity = Some(valid);
+                    if valid {
+                        match scalar.as_ref() {
+                            Some(ConstructionScalarRef::Full(owner)) => {
+                                match session.create_public(owner) {
+                                    Ok(Some(created)) => {
+                                        report.created = Some(true);
+                                        report.compressed = Some(session.serialize_public(created));
+                                    }
+                                    Ok(None) => report.created = Some(false),
+                                    Err(error) => break 'operation Err(error),
+                                }
+                            }
+                            Some(ConstructionScalarRef::XOnly(owner)) => {
+                                match session.create_keypair(owner, &mut keypair) {
+                                    Ok(Some(initialized)) => {
+                                        report.created = Some(true);
+                                        let extracted = session.extract_xonly(initialized);
+                                        report.extracted = Some(true);
+                                        let (public, parity) = session.serialize_xonly(extracted);
+                                        report.xonly = Some(public);
+                                        report.parity = Some(parity);
+                                    }
+                                    Ok(None) => report.created = Some(false),
+                                    Err(error) => break 'operation Err(error),
+                                }
+                            }
+                            None => std::process::abort(),
                         }
                     }
                 }
-            }
+                Ok(())
+            };
             session.destroy();
+            operation?;
             if matches!(report.validity, Some(false)) || matches!(report.created, Some(false)) {
                 break;
             }
@@ -1184,7 +1354,7 @@ mod tests {
                 let scalar = if batch.cause.is_none() {
                     match KeyProtection::verify(budget) {
                         Ok(protection) => match FullScalar::generate(&protection) {
-                            Ok(owner) => ScalarAcquisition::Acquired(owner),
+                            Ok(owner) => ScalarAcquisition::AcquiredFull(owner),
                             Err(owner) => ScalarAcquisition::AcquisitionFailed(owner),
                         },
                         Err(error) => ScalarAcquisition::VerificationFailed(error),
@@ -1246,8 +1416,90 @@ mod tests {
         ));
     }
 
+    /// One protected x-only scalar reaches keypair creation and public extraction.
+    /// (´verif:wdguide:custody-native-xonly´)
+    /// ´test:unit:custody-native-xonly´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "x-only native-call evidence is owed under verif:wdguide:custody-native-xonly"]
+    fn custody_native_xonly() {
+        if std::env::var("CUSTODY_XONLY_CASE").is_ok() {
+            let budget: usize = std::env::var("CUSTODY_XONLY_BUDGET")
+                .unwrap()
+                .parse()
+                .unwrap();
+            OperationsProtection::for_credential().unwrap();
+            std::thread::spawn(move || {
+                let batch = ReservationBatch::acquire(0, 1, budget);
+                let scalar = if batch.cause.is_none() {
+                    match KeyProtection::verify(budget) {
+                        Ok(protection) => match XOnlyScalar::generate(&protection) {
+                            Ok(owner) => ScalarAcquisition::AcquiredXOnly(owner),
+                            Err(owner) => ScalarAcquisition::AcquisitionFailed(owner),
+                        },
+                        Err(error) => ScalarAcquisition::VerificationFailed(error),
+                    }
+                } else {
+                    ScalarAcquisition::NotAttempted
+                };
+                let mut construction = ScalarConstruction { batch, scalar };
+                let public = construction.exercise();
+                let ended = construction
+                    .batch
+                    .workspaces
+                    .iter()
+                    .all(|entry| entry.context.state == ContextState::Ended);
+                let ending = construction.complete(public);
+                assert!(ended);
+                assert!(ending.batch.cause.is_none());
+                assert_eq!(ending.batch.source, None);
+                assert!(!ending.batch.unconfirmed);
+                assert_eq!(ending.batch.accounts.len(), 1);
+                assert_eq!(ending.batch.accounts[0].slot, 0);
+                assert_eq!(
+                    ending.batch.accounts[0].completion,
+                    Completion::Erased {
+                        unlock: Release::Confirmed,
+                        unmap: Release::Confirmed,
+                    }
+                );
+                assert_eq!(ending.scalar_source, None);
+                assert_eq!(
+                    ending.scalar_completion,
+                    Some(Completion::Erased {
+                        unlock: Release::Confirmed,
+                        unmap: Release::Confirmed,
+                    })
+                );
+                let public = ending.public.unwrap();
+                assert_eq!(public.validity, Some(true));
+                assert_eq!(public.created, Some(true));
+                assert_eq!(public.extracted, Some(true));
+                assert!(public.xonly.is_some());
+                assert!(matches!(public.parity, Some(0 | 1)));
+                println!("custody x-only case finished: ordinary");
+            })
+            .join()
+            .unwrap();
+            return;
+        }
+        let output = labelled_child(
+            "execution::tests::custody_native_xonly",
+            "CUSTODY_XONLY_CASE",
+            "ordinary",
+            "CUSTODY_XONLY_BUDGET",
+            two_page_budget(),
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(has_marker(
+            &output,
+            "custody x-only case finished: ordinary"
+        ));
+    }
+
     /// Pure return controls distinguish the admitted ordinary outcomes from defects.
     /// (´verif:wdguide:custody-native-full-public-sites´)
+    /// (´verif:wdguide:custody-native-xonly-sites´)
     /// ´test:unit:custody-native-full-public-results´
     #[test]
     fn custody_native_full_public_results() {
@@ -1258,6 +1510,43 @@ mod tests {
         assert!(!serialized_public_complete(0, 33));
         assert!(!serialized_public_complete(1, 32));
         assert!(!serialized_public_complete(1, 34));
+        assert!(extracted_xonly_complete(1, 0));
+        assert!(extracted_xonly_complete(1, 1));
+        assert!(!extracted_xonly_complete(0, 0));
+        assert!(!extracted_xonly_complete(1, -1));
+        assert!(!extracted_xonly_complete(1, 2));
+        for state in [
+            ContextState::Randomized,
+            ContextState::ScalarChecked,
+            ContextState::PublicRefused,
+            ContextState::PublicSerialized,
+            ContextState::KeypairRefused,
+            ContextState::XOnlySerialized,
+        ] {
+            assert!(context_state_can_destroy(state));
+            assert!(!context_state_can_complete(state));
+        }
+        for state in [
+            ContextState::Creating,
+            ContextState::Live,
+            ContextState::Randomizing,
+            ContextState::ScalarChecking,
+            ContextState::PublicCreating,
+            ContextState::PublicCreated,
+            ContextState::PublicSerializing,
+            ContextState::KeypairCreating,
+            ContextState::KeypairCreated,
+            ContextState::XOnlyExtracting,
+            ContextState::XOnlyExtracted,
+            ContextState::XOnlySerializing,
+        ] {
+            assert!(!context_state_can_destroy(state));
+            assert!(!context_state_can_complete(state));
+        }
+        assert!(!context_state_can_destroy(ContextState::Fresh));
+        assert!(!context_state_can_destroy(ContextState::Ended));
+        assert!(context_state_can_complete(ContextState::Fresh));
+        assert!(context_state_can_complete(ContextState::Ended));
     }
 
     /// Supplied reports test the closed completion translation without simulating erasure.

@@ -158,6 +158,42 @@
 //! fn consume(_: ScalarIn<'_>) {}
 //! fn twice(loan: ScalarIn<'_>) { consume(loan); consume(loan); }
 //! ```
+//!
+//! The protected keypair slot excludes overlapping output and input, workspace
+//! completion during a loan, thread transfer, and a second use of an input
+//! (´verif:wdguide:custody-native-xonly-sites´).
+//!
+//! ```compile_fail,E0502
+//! use wallet_secret_memory::wallet_key::KeypairSlot;
+//! fn overlap(slot: &mut KeypairSlot<'_>) {
+//!     let output = slot.output();
+//!     let input = slot.input();
+//!     drop((output, input));
+//! }
+//! ```
+//!
+//! ```compile_fail,E0505
+//! use wallet_secret_memory::wallet_key::WalletWorkspace;
+//! fn finish(mut workspace: WalletWorkspace) {
+//!     let (_, _, _, mut slot) = workspace.prepare().unwrap().into_parts();
+//!     let output = slot.output();
+//!     let _ = workspace.complete();
+//!     drop(output);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::KeypairIn;
+//! fn transfer(loan: KeypairIn<'static>) {
+//!     std::thread::spawn(move || drop(loan));
+//! }
+//! ```
+//!
+//! ```compile_fail,E0382
+//! use wallet_secret_memory::wallet_key::KeypairIn;
+//! fn consume(_: KeypairIn<'_>) {}
+//! fn twice(loan: KeypairIn<'_>) { consume(loan); consume(loan); }
+//! ```
 
 #[allow(
     dead_code,
