@@ -149,6 +149,11 @@ enum ContextState {
     PublicRefused,
     PublicSerializing,
     PublicSerialized,
+    EcdsaSigning,
+    EcdsaSigned,
+    EcdsaRefused,
+    EcdsaSerializing,
+    EcdsaSerialized,
     FullParsing,
     FullControlRefused,
     FullParseRefused,
@@ -175,6 +180,8 @@ fn context_state_can_destroy(state: ContextState) -> bool {
             | ContextState::ScalarChecked
             | ContextState::PublicRefused
             | ContextState::PublicSerialized
+            | ContextState::EcdsaRefused
+            | ContextState::EcdsaSerialized
             | ContextState::KeypairRefused
             | ContextState::XOnlySerialized
             | ContextState::FullControlRefused
@@ -229,6 +236,10 @@ struct CreatedPublic {
     slot: MaybeUninit<PublicKey>,
 }
 
+struct SignedEcdsa {
+    slot: MaybeUninit<Signature>,
+}
+
 struct InitializedKeypair<'a, 'b> {
     slot: &'a KeypairSlot<'b>,
 }
@@ -253,6 +264,30 @@ fn classify_public_create(result: c_int) -> Option<bool> {
 
 fn serialized_public_complete(result: c_int, length: usize) -> bool {
     result == 1 && length == 33
+}
+
+fn classify_ecdsa_sign(result: c_int) -> Option<bool> {
+    match result {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn serialized_ecdsa_complete(result: c_int) -> bool {
+    result == 1
+}
+
+fn fixed_nonce_present(nonce: NonceFn) -> bool {
+    nonce.is_some()
+}
+
+fn ecdsa_sign_entry(state: ContextState) -> bool {
+    state == ContextState::PublicSerialized
+}
+
+fn ecdsa_serialize_entry(state: ContextState) -> bool {
+    state == ContextState::EcdsaSigned
 }
 
 fn extracted_xonly_complete(result: c_int, parity: c_int) -> bool {
@@ -514,6 +549,80 @@ impl<'a> ContextSession<'a> {
         }
         self.state.state = ContextState::PublicSerialized;
         compressed
+    }
+
+    #[expect(unsafe_code, reason = "fixed internal RFC6979 selection")]
+    fn rfc6979() -> NonceFn {
+        // SAFETY: The sole construction caller ContextSession::sign_ecdsa reads the immutable nonce_function_rfc6979 declaration from the selected linked archive. Its NonceFn representation and non-null function value agree with the binding and headers; the symbol remains initialized, live and unmodified for the process lifetime, with no conflicting write. The value is retained privately, checked as Some and passed only to the admitted ECDSA sign path, never invoked directly or supplied by a consumer. This read calls nothing and accesses no scalar. The selected signer recognizes this exact value and uses its retained context's hash state. Declaration, symbol and archive agreement precede execution.
+        // (´cav:wdguide:custody-native-rfc6979´)
+        let nonce = unsafe { nonce_function_rfc6979 };
+        if !fixed_nonce_present(nonce) {
+            std::process::abort();
+        }
+        nonce
+    }
+
+    // No caller until the executing test extension (´verif:wdguide:custody-native-ecdsa´).
+    #[expect(dead_code, reason = "joined before its executing test extension")]
+    #[expect(unsafe_code, reason = "owned protected ECDSA signing")]
+    fn sign_ecdsa(
+        &mut self,
+        owner: &FullScalar,
+        message: &[u8; 32],
+        additional: EcdsaAdditionalIn<'_>,
+    ) -> Result<Option<SignedEcdsa>, Error> {
+        if !ecdsa_sign_entry(self.state.state) || self.context.is_none() {
+            std::process::abort();
+        }
+        let scalar = owner.scalar_in()?;
+        let nonce = Self::rfc6979();
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let mut slot = MaybeUninit::<Signature>::uninit();
+        let output = slot.as_mut_ptr();
+        let message = message.as_ptr();
+        let context = handle.input();
+        self.state.state = ContextState::EcdsaSigning;
+        // SAFETY: The sole construction caller ReservationBatch::exercise_contexts retains the same complete FullScalar that validated and produced the full public key and this session's successfully created and randomized proper context in the current process with unchanged callbacks. context is borrowed through NativeContext::input; scalar is FullScalar::scalar_in for its initialized readable 32-byte field. additional is the fresh non-null readable 32-byte protected EcdsaAdditionalIn consumed from this workspace's SigningAuxIn::into_ecdsa. message is the complete initialized public 32-byte array. nonce is the non-null NonceFn from this module's fixed RFC6979 read. output is a distinct non-null aligned writable MaybeUninit<Signature> slot of the binding's full extent. All regions remain backed and disjoint, with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is EcdsaSigning; C retains no pointer and the context remains owned until destruction returns. Only result 1 constructs SignedEcdsa; result 0 discards output unread and records destroy-only EcdsaRefused without retry. Any other result aborts. Declaration and selected archive agreement, the without-VERIFY build, nonce policy, all-return residue account and independently examined non-returning default callbacks precede execution. No production signature permission follows.
+        // (´cav:wdguide:custody-native-ecdsa-sign´)
+        let result = unsafe { ecdsa_sign(context, output, message, scalar, nonce, additional) };
+        match classify_ecdsa_sign(result) {
+            Some(true) => {
+                self.state.state = ContextState::EcdsaSigned;
+                Ok(Some(SignedEcdsa { slot }))
+            }
+            Some(false) => {
+                self.state.state = ContextState::EcdsaRefused;
+                Ok(None)
+            }
+            None => std::process::abort(),
+        }
+    }
+
+    // No caller until the executing test extension (´verif:wdguide:custody-native-ecdsa´).
+    #[expect(dead_code, reason = "joined before its executing test extension")]
+    #[expect(unsafe_code, reason = "owned compact ECDSA serialization")]
+    fn serialize_ecdsa(&mut self, signed: SignedEcdsa) -> [u8; 64] {
+        if !ecdsa_serialize_entry(self.state.state) {
+            std::process::abort();
+        }
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let input = signed.slot.as_ptr();
+        let mut compact = [0u8; 64];
+        let output = compact.as_mut_ptr();
+        let context = handle.input();
+        self.state.state = ContextState::EcdsaSerializing;
+        // SAFETY: The sole construction caller ReservationBatch::exercise_contexts supplies SignedEcdsa only after result 1 of this path's ECDSA signing and retains this session's proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input is the non-null aligned pointer to the initialized unmodified Signature in that consumed private wrapper's slot. output is a distinct non-null writable full 64-byte public array. All extents remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is EcdsaSerializing; C retains no pointer and the context remains owned until destruction returns. Only result 1 permits observing the compact bytes; any other result aborts without partial output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, all-return account and independently examined non-returning default callbacks precede execution. No verified-signature or production permission follows.
+        // (´cav:wdguide:custody-native-ecdsa-serialize´)
+        let result = unsafe { ecdsa_signature_serialize_compact(context, output, input) };
+        if !serialized_ecdsa_complete(result) {
+            std::process::abort();
+        }
+        self.state.state = ContextState::EcdsaSerialized;
+        compact
     }
 
     #[expect(unsafe_code, reason = "bounded compressed public key parsing")]
@@ -1626,9 +1735,11 @@ mod tests {
     /// Pure return controls distinguish the admitted ordinary outcomes from defects.
     /// (´verif:wdguide:custody-native-full-public-sites´)
     /// (´verif:wdguide:custody-native-xonly-sites´)
+    /// (´verif:wdguide:custody-native-ecdsa-sites´)
     /// ´test:unit:custody-native-full-public-results´
     #[test]
     fn custody_native_full_public_results() {
+        assert!(!fixed_nonce_present(None));
         assert_eq!(classify_public_create(0), Some(false));
         assert_eq!(classify_public_create(1), Some(true));
         assert_eq!(classify_public_create(2), None);
@@ -1641,11 +1752,27 @@ mod tests {
         assert!(!extracted_xonly_complete(0, 0));
         assert!(!extracted_xonly_complete(1, -1));
         assert!(!extracted_xonly_complete(1, 2));
+        assert_eq!(classify_ecdsa_sign(0), Some(false));
+        assert_eq!(classify_ecdsa_sign(1), Some(true));
+        assert_eq!(classify_ecdsa_sign(2), None);
+        assert_eq!(classify_ecdsa_sign(-1), None);
+        assert!(serialized_ecdsa_complete(1));
+        assert!(!serialized_ecdsa_complete(0));
+        assert!(!serialized_ecdsa_complete(2));
+        assert!(ecdsa_sign_entry(ContextState::PublicSerialized));
+        assert!(!ecdsa_sign_entry(ContextState::EcdsaRefused));
+        assert!(!ecdsa_sign_entry(ContextState::EcdsaSigned));
+        assert!(!ecdsa_sign_entry(ContextState::EcdsaSerialized));
+        assert!(ecdsa_serialize_entry(ContextState::EcdsaSigned));
+        assert!(!ecdsa_serialize_entry(ContextState::EcdsaRefused));
+        assert!(!ecdsa_serialize_entry(ContextState::EcdsaSerialized));
         for state in [
             ContextState::Randomized,
             ContextState::ScalarChecked,
             ContextState::PublicRefused,
             ContextState::PublicSerialized,
+            ContextState::EcdsaRefused,
+            ContextState::EcdsaSerialized,
             ContextState::KeypairRefused,
             ContextState::XOnlySerialized,
         ] {
@@ -1660,6 +1787,9 @@ mod tests {
             ContextState::PublicCreating,
             ContextState::PublicCreated,
             ContextState::PublicSerializing,
+            ContextState::EcdsaSigning,
+            ContextState::EcdsaSigned,
+            ContextState::EcdsaSerializing,
             ContextState::KeypairCreating,
             ContextState::KeypairCreated,
             ContextState::XOnlyExtracting,
