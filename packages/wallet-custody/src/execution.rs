@@ -325,7 +325,7 @@ fn full_parse_entry(state: ContextState) -> bool {
 fn xonly_parse_entry(state: ContextState) -> bool {
     matches!(
         state,
-        ContextState::XOnlySerialized | ContextState::XOnlyControlRefused
+        ContextState::Bip340Signed | ContextState::XOnlyControlRefused
     )
 }
 
@@ -337,7 +337,7 @@ fn classify_public_parse_result(
         (ContextState::EcdsaSerialized, 0) => Some((ContextState::FullControlRefused, false)),
         (ContextState::FullControlRefused, 0) => Some((ContextState::FullParseRefused, false)),
         (ContextState::FullControlRefused, 1) => Some((ContextState::FullParsed, true)),
-        (ContextState::XOnlySerialized, 0) => Some((ContextState::XOnlyControlRefused, false)),
+        (ContextState::Bip340Signed, 0) => Some((ContextState::XOnlyControlRefused, false)),
         (ContextState::XOnlyControlRefused, 0) => Some((ContextState::XOnlyParseRefused, false)),
         (ContextState::XOnlyControlRefused, 1) => Some((ContextState::XOnlyParsed, true)),
         _ => None,
@@ -513,8 +513,6 @@ impl<'a> ContextSession<'a> {
         (public, extracted.parity)
     }
 
-    // No caller until the executing test extension (´verif:wdguide:custody-native-bip340´).
-    #[expect(dead_code, reason = "joined before its executing test extension")]
     #[expect(unsafe_code, reason = "owned protected BIP-340 signing")]
     fn sign_bip340(
         &mut self,
@@ -828,6 +826,8 @@ struct PublicConstruction {
     compressed: Option<[u8; 33]>,
     signed: Option<bool>,
     compact: Option<[u8; 64]>,
+    bip340_signed: Option<bool>,
+    bip340_signature: Option<[u8; 64]>,
     extracted: Option<bool>,
     xonly: Option<[u8; 32]>,
     parity: Option<c_int>,
@@ -951,7 +951,6 @@ impl ReservationBatch {
             entry.context.require_fresh();
             let prepared = entry.owner.prepare()?;
             let (allocation, seed, auxiliary, keypair) = prepared.into_parts();
-            let mut auxiliary = Some(auxiliary);
             let mut session = ContextSession::new(&mut entry.context);
             session.create(allocation);
             #[cfg(test)]
@@ -1004,7 +1003,7 @@ impl ReservationBatch {
                                         let compressed = session.serialize_public(created);
                                         report.compressed = Some(compressed);
                                         let message = [0x42; 32];
-                                        let additional = auxiliary.take().unwrap().into_ecdsa();
+                                        let additional = auxiliary.into_ecdsa();
                                         match session.sign_ecdsa(owner, &message, additional) {
                                             Ok(Some(signed)) => {
                                                 report.signed = Some(true);
@@ -1032,12 +1031,22 @@ impl ReservationBatch {
                                         let extracted = session.extract_xonly(&initialized);
                                         report.extracted = Some(true);
                                         let (public, parity) = session.serialize_xonly(extracted);
-                                        let control = [0xff; 32];
-                                        report.control_refused =
-                                            Some(!session.parse_xonly(&control));
-                                        report.parsed = Some(session.parse_xonly(&public));
                                         report.xonly = Some(public);
                                         report.parity = Some(parity);
+                                        let message = [0x42; 32];
+                                        let additional = auxiliary.into_bip340();
+                                        match session.sign_bip340(initialized, &message, additional)
+                                        {
+                                            Some(signature) => {
+                                                report.bip340_signed = Some(true);
+                                                report.bip340_signature = Some(signature);
+                                                let control = [0xff; 32];
+                                                report.control_refused =
+                                                    Some(!session.parse_xonly(&control));
+                                                report.parsed = Some(session.parse_xonly(&public));
+                                            }
+                                            None => report.bip340_signed = Some(false),
+                                        }
                                     }
                                     Ok(None) => report.created = Some(false),
                                     Err(error) => break 'operation Err(error),
@@ -1054,6 +1063,7 @@ impl ReservationBatch {
             if matches!(report.validity, Some(false))
                 || matches!(report.created, Some(false))
                 || matches!(report.signed, Some(false))
+                || matches!(report.bip340_signed, Some(false))
             {
                 break;
             }
@@ -1729,9 +1739,10 @@ mod tests {
         ));
     }
 
-    /// One protected x-only scalar reaches keypair extraction and both parser controls.
+    /// One protected x-only scalar reaches keypair extraction, BIP-340 signing and both parser controls.
     /// (´verif:wdguide:custody-native-xonly´)
     /// (´verif:wdguide:custody-native-public-parse´)
+    /// (´verif:wdguide:custody-native-bip340´)
     /// ´test:unit:custody-native-xonly´
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
@@ -1787,11 +1798,28 @@ mod tests {
                 let public = ending.public.unwrap();
                 assert_eq!(public.validity, Some(true));
                 assert_eq!(public.created, Some(true));
+                assert_eq!(public.bip340_signed, Some(true));
                 assert_eq!(public.control_refused, Some(true));
                 assert_eq!(public.parsed, Some(true));
                 assert_eq!(public.extracted, Some(true));
                 assert!(public.xonly.is_some());
                 assert!(matches!(public.parity, Some(0 | 1)));
+                let signature = public.bip340_signature.unwrap();
+                let r: [u8; 32] = signature[..32].try_into().unwrap();
+                let s: [u8; 32] = signature[32..].try_into().unwrap();
+                let zero = [0u8; 32];
+                let p = [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xfe, 0xff, 0xff, 0xfc, 0x2f,
+                ];
+                let n = [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2,
+                    0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+                ];
+                assert!(zero < r && r < p);
+                assert!(s < n);
                 println!("custody x-only case finished: ordinary");
             })
             .join()
@@ -1920,10 +1948,10 @@ mod tests {
         assert!(!full_parse_entry(ContextState::XOnlySerialized));
         assert!(!full_parse_entry(ContextState::FullParsed));
         assert!(!full_parse_entry(ContextState::FullParseRefused));
-        assert!(xonly_parse_entry(ContextState::XOnlySerialized));
+        assert!(xonly_parse_entry(ContextState::Bip340Signed));
         assert!(xonly_parse_entry(ContextState::XOnlyControlRefused));
+        assert!(!xonly_parse_entry(ContextState::XOnlySerialized));
         assert!(!xonly_parse_entry(ContextState::Bip340Signing));
-        assert!(!xonly_parse_entry(ContextState::Bip340Signed));
         assert!(!xonly_parse_entry(ContextState::Bip340Refused));
         assert!(!xonly_parse_entry(ContextState::PublicSerialized));
         assert!(!xonly_parse_entry(ContextState::XOnlyParsed));
@@ -1934,7 +1962,7 @@ mod tests {
                 ContextState::FullControlRefused,
             ),
             (
-                ContextState::XOnlySerialized,
+                ContextState::Bip340Signed,
                 ContextState::XOnlyControlRefused,
             ),
         ] {
