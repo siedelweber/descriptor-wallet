@@ -1,4 +1,4 @@
-//! A private owning mapping; no byte export or signing operation is admitted.
+//! A private owning mapping; no byte export apart from AgreementResultLoan's complete digest view, and no signing operation, is admitted.
 //! (´def:wdguide:memory-owner´)
 //!
 //! The operations route has one typed protection and credential pair:

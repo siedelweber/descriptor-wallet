@@ -25,6 +25,7 @@ fn custody_native_addresses() {
         ecdsa_sign as *const (),
         ecdsa_signature_serialize_compact as *const (),
         schnorrsig_sign32 as *const (),
+        ecdh as *const (),
     ];
     for address in functions {
         std::hint::black_box(address);

@@ -48,6 +48,59 @@
 //! fn pointer(value: &FullScalar) { let _ = value.as_ptr(); }
 //! ```
 //!
+//! Agreement owners cannot substitute for signing owners or export their scalar.
+//! (´verif:wdguide:agreement-construction´)
+//! ```compile_fail,E0308
+//! use wallet_secret_memory::wallet_key::{AgreementScalar, FullScalar};
+//! fn substitute(value: AgreementScalar) -> FullScalar { value }
+//! ```
+//! ```compile_fail,E0599
+//! use wallet_secret_memory::wallet_key::AgreementScalar;
+//! fn export(value: &AgreementScalar) { let _ = value.bytes(); }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::AgreementOut;
+//! fn forge<'a>() -> AgreementOut<'a> { AgreementOut { pointer: std::ptr::null_mut(), marker: std::marker::PhantomData } }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::AgreementResult;
+//! fn transfer(value: AgreementResult) { std::thread::spawn(move || drop(value)); }
+//! ```
+//! ```compile_fail,E0499
+//! use wallet_secret_memory::wallet_key::AgreementResult;
+//! fn overlap(value: &mut AgreementResult) { let first = value.output(); let second = value.lend(|_| ()); drop((first, second)); }
+//! ```
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::AgreementResultLoan;
+//! fn forge<'a>(bytes: &'a [u8; 32]) -> AgreementResultLoan<'a> {
+//!     AgreementResultLoan { bytes, non_thread_safe: std::marker::PhantomData }
+//! }
+//! ```
+//! ```compile_fail
+//! use wallet_secret_memory::wallet_key::AgreementResult;
+//! fn escape(owner: &mut AgreementResult) -> &[u8; 32] {
+//!     let mut escaped = None;
+//!     owner.lend(|loan| escaped = Some(loan.bytes())).unwrap();
+//!     escaped.unwrap()
+//! }
+//! ```
+//! ```compile_fail,E0382
+//! use wallet_secret_memory::wallet_key::AgreementScalar;
+//! fn copy(value: AgreementScalar) { let second = value; drop(value); drop(second); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::AgreementScalar;
+//! fn forge() -> AgreementScalar { [0u8; 32].into() }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::AgreementScalar;
+//! fn transfer(value: AgreementScalar) { std::thread::spawn(move || drop(value)); }
+//! ```
+//! ```compile_fail,E0599
+//! use wallet_secret_memory::wallet_key::AgreementScalar;
+//! fn pointer(value: &AgreementScalar) { let _ = value.as_ptr(); }
+//! ```
+//!
 //! ```compile_fail,E0599
 //! use wallet_secret_memory::wallet_key::FullScalar;
 //! fn callback(value: &FullScalar) { let _ = value.with_bytes(|_| ()); }
@@ -1290,6 +1343,98 @@ pub struct FullScalar(ScalarOwner);
 /// (´conv:wdguide:memory-key-types´)
 pub struct XOnlyScalar(ScalarOwner);
 
+/// A separate complete scalar role for construction agreement.
+/// (´spec:wdguide:agreement-memory´)
+pub struct AgreementScalar(ScalarOwner);
+
+/// The exclusive native output loan of a separate protected result home.
+/// (´spec:wdguide:agreement-memory´)
+#[repr(transparent)]
+pub struct AgreementOut<'a> {
+    pointer: *mut c_uchar,
+    marker: PhantomData<(&'a mut [u8; 32], Rc<()>)>,
+}
+
+/// A complete digest view for one synchronous agreement visitor.
+/// (´dec:wdguide:agreement-readable-result-admission´)
+pub struct AgreementResultLoan<'a> {
+    bytes: &'a [u8; 32],
+    non_thread_safe: PhantomData<Rc<()>>,
+}
+
+impl AgreementResultLoan<'_> {
+    /// Read only the complete hashed agreement result.
+    pub fn bytes(&self) -> &[u8; 32] {
+        self.bytes
+    }
+}
+
+/// A distinct protected home for one hashed agreement result.
+/// (´spec:wdguide:agreement-memory´)
+pub struct AgreementResult {
+    home: Home,
+    output_lent: bool,
+    visited: bool,
+    non_thread_safe: PhantomData<Rc<()>>,
+}
+
+impl AgreementResult {
+    /// Acquire a separately charged, protected result home.
+    /// # Errors
+    /// Returns an owned failure when acquisition refuses.
+    pub fn acquire(protection: &KeyProtection) -> Result<Self, AcquisitionFailure> {
+        Ok(Self {
+            home: protection
+                .home
+                .acquire_wallet(WalletRole::AgreementResult)
+                .map_err(AcquisitionFailure)?,
+            output_lent: false,
+            visited: false,
+            non_thread_safe: PhantomData,
+        })
+    }
+
+    /// Lend the one writable native result operand after erasing its extent.
+    /// # Errors
+    /// Refuses a second output or an invalid mapping owner.
+    pub fn output(&mut self) -> Result<AgreementOut<'_>, Error> {
+        if self.output_lent {
+            return Err(Error::Size);
+        }
+        let region = self.home.agreement_result_mut()?;
+        region.fill(0);
+        self.output_lent = true;
+        Ok(AgreementOut {
+            pointer: region.as_mut_ptr(),
+            marker: PhantomData,
+        })
+    }
+
+    /// Visit the complete result exactly once after native success and ending.
+    /// # Errors
+    /// Refuses a missing output, a second visitor or an invalid mapping owner.
+    pub fn lend(
+        &mut self,
+        visitor: impl for<'a> FnOnce(AgreementResultLoan<'a>),
+    ) -> Result<(), Error> {
+        if !self.output_lent || self.visited {
+            return Err(Error::Size);
+        }
+        let region = self.home.agreement_result_mut()?;
+        self.visited = true;
+        visitor(AgreementResultLoan {
+            bytes: region,
+            non_thread_safe: PhantomData,
+        });
+        Ok(())
+    }
+
+    /// Account for erasure and release of the result home.
+    pub fn complete(self) -> Completion {
+        self.home.wallet_complete()
+    }
+}
+
 macro_rules! scalar_role {
     ($name:ident) => {
         impl $name {
@@ -1361,6 +1506,45 @@ macro_rules! scalar_role {
 
 scalar_role!(FullScalar);
 scalar_role!(XOnlyScalar);
+
+impl AgreementScalar {
+    /// Acquire a fresh complete candidate in protected storage.
+    /// # Errors
+    /// Returns an owned failure when acquisition or entropy refuses.
+    pub fn generate(protection: &KeyProtection) -> Result<Self, AcquisitionFailure> {
+        ScalarOwner::generate(protection).map(Self)
+    }
+
+    /// Acquire an unfilled protected reception destination.
+    /// # Errors
+    /// Returns an owned failure when acquisition refuses.
+    pub fn restoration_destination(protection: &KeyProtection) -> Result<Self, AcquisitionFailure> {
+        ScalarOwner::restoration_destination(protection).map(Self)
+    }
+
+    /// Lend this destination for one exact protected reception.
+    /// # Errors
+    /// Refuses generated, previously lent or invalid ownership.
+    pub fn inbound(&mut self) -> Result<ScalarInbound<'_>, Error> {
+        self.0.inbound()
+    }
+
+    /// Lend only a complete scalar's const operand address.
+    /// # Errors
+    /// Refuses incomplete fields or an invalid mapping owner.
+    pub fn scalar_in(&self) -> Result<ScalarIn<'_>, Error> {
+        let region = self.0.home.scalar_region(self.0.received == 32)?;
+        Ok(ScalarIn {
+            pointer: region.as_ptr(),
+            marker: PhantomData,
+        })
+    }
+
+    /// Account for erasure and release of the scalar home.
+    pub fn complete(self) -> Completion {
+        self.0.home.wallet_complete()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1798,6 +1982,7 @@ mod tests {
         const CASES: &[&str] = &[
             "normal",
             "aggregate",
+            "agreement",
             "budget",
             "advice",
             "partial-seed",
@@ -1900,6 +2085,51 @@ mod tests {
             for owner in [first, second] {
                 assert_eq!(
                     owner.complete(),
+                    Completion::Erased {
+                        unlock: Release::Confirmed,
+                        unmap: Release::Confirmed,
+                    }
+                );
+            }
+            assert_eq!(wallet_reserved_test(), before);
+            return;
+        }
+        if case == "agreement" {
+            let workspace = WalletWorkspace::acquire(&protection, &layout)
+                .unwrap_or_else(|failure| panic!("workspace: {:?}", failure.cause()));
+            let scalar = AgreementScalar::generate(&protection)
+                .unwrap_or_else(|failure| panic!("scalar: {:?}", failure.cause()));
+            let mut result = AgreementResult::acquire(&protection)
+                .unwrap_or_else(|failure| panic!("result: {:?}", failure.cause()));
+            let page = runtime_page();
+            let scalar_charge = page_charge(32, page).unwrap();
+            let result_charge = page_charge(32, page).unwrap();
+            let aggregate = charge
+                .checked_add(scalar_charge)
+                .and_then(|value| value.checked_add(result_charge))
+                .unwrap();
+            assert_eq!(wallet_reserved_test(), before + aggregate);
+            result.home.agreement_result_mut().unwrap().fill(0xa5);
+            {
+                let _output = result.output().unwrap();
+            }
+            assert!(
+                result
+                    .home
+                    .agreement_result_mut()
+                    .unwrap()
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+            assert!(matches!(result.output(), Err(Error::Size)));
+            result.home.agreement_result_mut().unwrap().fill(0x5a);
+            result
+                .lend(|loan| assert!(loan.bytes().iter().all(|byte| *byte == 0x5a)))
+                .unwrap();
+            assert!(matches!(result.lend(|_| ()), Err(Error::Size)));
+            for completion in [workspace.complete(), scalar.complete(), result.complete()] {
+                assert_eq!(
+                    completion,
                     Completion::Erased {
                         unlock: Release::Confirmed,
                         unmap: Release::Confirmed,

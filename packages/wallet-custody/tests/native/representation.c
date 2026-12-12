@@ -4,6 +4,7 @@
 #include <secp256k1_preallocated.h>
 #include <secp256k1_extrakeys.h>
 #include <secp256k1_schnorrsig.h>
+#include <secp256k1_ecdh.h>
 
 /* Compiled shape and prototype measurements only. The object is never linked.
  * (´spec:wdguide:custody-native-representation-c´) */
@@ -109,6 +110,12 @@ _Static_assert(__builtin_types_compatible_p(
     __typeof__(&rustsecp256k1_v0_14_schnorrsig_sign32),
     int (*)(const Ctx *, unsigned char *, const unsigned char *, const Kp *,
             const unsigned char *)), "schnorrsig_sign32");
+
+/* Roster row: ecdh. */
+_Static_assert(__builtin_types_compatible_p(
+    __typeof__(&rustsecp256k1_v0_14_ecdh),
+    int (*)(const Ctx *, unsigned char *, const Pk *, const unsigned char *,
+            rustsecp256k1_v0_14_ecdh_hash_function, void *)), "ecdh");
 
 #define WALLET_NATIVE_MEASURE(name, type)                                      \
     unsigned char wallet_native_rep_##name##_size[sizeof(type)];             \

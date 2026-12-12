@@ -1,16 +1,17 @@
-use core::ffi::{c_int, c_uchar, c_uint};
+use core::ffi::{c_int, c_uchar, c_uint, c_void};
 use std::{alloc::Layout, future::Future, mem::MaybeUninit};
 
-use secp256k1_sys::{NonceFn, PublicKey, Signature, XOnlyPublicKey};
+use secp256k1_sys::{EcdhHashFn, NonceFn, PublicKey, Signature, XOnlyPublicKey};
 use wallet_descriptor_types::{Descriptor, KeyType, Program, PublicData};
 use wallet_rest_types::{RestCause, RestFailure, RestPhase};
 use wallet_secret_memory::{
     Error,
     socket::{SocketReadHalf, SocketWriteHalf, StdUnixReadHalf},
     wallet_key::{
-        AcquisitionFailure, Bip340AuxIn, Completion, ContextAllocation, ContextIn, ContextInOut,
-        ContextSeedIn, EcdsaAdditionalIn, FullScalar, KeyProtection, KeypairIn, KeypairOut,
-        KeypairSlot, NativeContext, NativeLayout, Release, ScalarIn, ScalarInbound, ScalarOutbound,
+        AcquisitionFailure, AgreementOut, AgreementResult, AgreementResultLoan, AgreementScalar,
+        Bip340AuxIn, Completion, ContextAllocation, ContextIn, ContextInOut, ContextSeedIn,
+        EcdsaAdditionalIn, FullScalar, KeyProtection, KeypairIn, KeypairOut, KeypairSlot,
+        NativeContext, NativeLayout, Release, ScalarIn, ScalarInbound, ScalarOutbound,
         SigningAuxIn, SuppliedSigningAuxIn, TransferOutcome, TransferReport, WalletWorkspace,
         XOnlyScalar,
     },
@@ -18,7 +19,7 @@ use wallet_secret_memory::{
 
 use crate::transitions::{RestRef, Transition, WorkKind, carrier_associated};
 
-// SAFETY: These declarations name only the selected closed native roster and call nothing. Their C signatures, link names, pointer element types and transparent operand argument and return representations must agree with the selected binding and headers before use. Each separately admitted caller must establish valid aligned backing, initialized inputs and valid writable output extents, the fixed lengths and flags, null exclusions except unused parity, disjoint message and signature buffers and all other required nonoverlap. Owners retain backing and exclude conflicting access throughout each loan; the returned context handle remains tied to its allocation until destruction returns, and keypair input follows successful initialization. The selected build is without VERIFY on the examined 64-bit backends. Dependency fault callbacks must not return or resume use, and their panic and termination evidence remains owed. The declared non-null context return relies on the fixed valid flags and on these callbacks not returning. This declaration supplies no call, static-read, representation or execution permission.
+// SAFETY: These declarations name only the selected closed native roster and call nothing. Their C signatures, link names, pointer element types and transparent operand argument and return representations must agree with the selected binding and headers before use. Each separately admitted caller must establish valid aligned backing, initialized inputs and valid writable output extents, the fixed lengths and flags, null exclusions except unused parity and the fixed ECDH hash-function and data selectors, disjoint message and signature buffers and all other required nonoverlap. ECDH output is an exclusive writable 32-byte AgreementOut, its public input is initialized by successful parsing, and its None hash function and null data select only the examined SHA-256 compressed-point branch. Owners retain backing and exclude conflicting access throughout each loan; the returned context handle remains tied to its allocation until destruction returns, and keypair input follows successful initialization. The selected build is without VERIFY on the examined 64-bit backends. Dependency fault callbacks must not return or resume use, and their panic and termination evidence remains owed. The declared non-null context return relies on the fixed valid flags and on these callbacks not returning. This declaration supplies no call, static-read, representation or execution permission.
 // (´cav:wdguide:custody-native-declaration´)
 #[expect(unsafe_code, reason = "closed custody native declarations")]
 unsafe extern "C" {
@@ -106,6 +107,15 @@ unsafe extern "C" {
         keypair: KeypairIn<'b>,
         auxiliary: Bip340AuxIn<'c>,
     ) -> c_int;
+    #[link_name = "rustsecp256k1_v0_14_ecdh"]
+    fn ecdh<'c, 'o, 's>(
+        context: ContextIn<'c>,
+        output: AgreementOut<'o>,
+        point: *const PublicKey,
+        scalar: ScalarIn<'s>,
+        hashfp: EcdhHashFn,
+        data: *mut c_void,
+    ) -> c_int;
 }
 
 #[expect(unsafe_code, reason = "fixed native context size query")]
@@ -144,6 +154,15 @@ enum ContextState {
     Live,
     Randomizing,
     Randomized,
+    AgreementInputSelected,
+    AgreementInputValidated,
+    AgreementInputRefused,
+    AgreementSelectedPublic,
+    AgreementMatched,
+    AgreementCorrespondenceRefused,
+    AgreementComputing,
+    AgreementComputed,
+    AgreementRefused,
     RestoreFullSelected,
     RestoreXOnlySelected,
     RestorePublicRefused,
@@ -191,6 +210,12 @@ fn context_state_can_destroy(state: ContextState) -> bool {
     matches!(
         state,
         ContextState::Randomized
+            | ContextState::AgreementInputRefused
+            | ContextState::AgreementInputValidated
+            | ContextState::AgreementMatched
+            | ContextState::AgreementComputed
+            | ContextState::AgreementRefused
+            | ContextState::AgreementCorrespondenceRefused
             | ContextState::RestoreFullSelected
             | ContextState::RestoreXOnlySelected
             | ContextState::RestorePublicRefused
@@ -288,6 +313,16 @@ struct CreatedPublic {
     slot: MaybeUninit<PublicKey>,
 }
 
+struct ParsedAgreementPoint {
+    slot: MaybeUninit<PublicKey>,
+}
+
+impl ParsedAgreementPoint {
+    fn as_ptr(&self) -> *const PublicKey {
+        self.slot.as_ptr()
+    }
+}
+
 struct SignedEcdsa {
     slot: MaybeUninit<Signature>,
 }
@@ -304,6 +339,20 @@ struct ExtractedXOnly {
 enum ConstructionScalarRef<'a> {
     Full(&'a FullScalar),
     XOnly(&'a XOnlyScalar),
+}
+
+enum FullOrAgreement<'a> {
+    Full(&'a FullScalar),
+    Agreement(&'a AgreementScalar),
+}
+
+impl<'a> FullOrAgreement<'a> {
+    fn scalar_in(&self) -> Result<ScalarIn<'a>, Error> {
+        match self {
+            Self::Full(owner) => owner.scalar_in(),
+            Self::Agreement(owner) => owner.scalar_in(),
+        }
+    }
 }
 
 enum ConstructionSigningAux<'a> {
@@ -418,6 +467,8 @@ fn full_parse_entry(state: ContextState) -> bool {
         ContextState::EcdsaSerialized
             | ContextState::FullControlRefused
             | ContextState::RestoreFullSelected
+            | ContextState::AgreementInputSelected
+            | ContextState::AgreementSelectedPublic
     )
 }
 
@@ -447,11 +498,48 @@ fn classify_public_parse_result(
         (ContextState::RestoreFullSelected | ContextState::RestoreXOnlySelected, 1) => {
             Some((ContextState::RestorePublicValidated, true))
         }
+        (ContextState::AgreementInputSelected, 0) => {
+            Some((ContextState::AgreementInputRefused, false))
+        }
+        (ContextState::AgreementInputSelected, 1) => {
+            Some((ContextState::AgreementInputValidated, true))
+        }
+        (ContextState::AgreementSelectedPublic, 0) => {
+            Some((ContextState::RestorePublicRefused, false))
+        }
+        (ContextState::AgreementSelectedPublic, 1) => {
+            Some((ContextState::RestorePublicValidated, true))
+        }
         _ => None,
     }
 }
 
 impl<'a> ContextSession<'a> {
+    fn select_agreement_input(&mut self) {
+        if self.state.state != ContextState::Randomized {
+            std::process::abort();
+        }
+        self.state.state = ContextState::AgreementInputSelected;
+    }
+
+    fn select_agreement_public(&mut self) {
+        if self.state.state != ContextState::AgreementInputValidated {
+            std::process::abort();
+        }
+        self.state.state = ContextState::AgreementSelectedPublic;
+    }
+
+    fn record_agreement_match(&mut self, matched: bool) {
+        if self.state.state != ContextState::PublicSerialized {
+            std::process::abort();
+        }
+        self.state.state = if matched {
+            ContextState::AgreementMatched
+        } else {
+            ContextState::AgreementCorrespondenceRefused
+        };
+    }
+
     fn select_restoration(&mut self, key_type: KeyType) {
         let Some(next) = restoration_selection(self.state.state, key_type) else {
             std::process::abort();
@@ -488,7 +576,7 @@ impl<'a> ContextSession<'a> {
         }
         self.state.state = ContextState::Creating;
         let flags = secp256k1_sys::SECP256K1_START_NONE;
-        // SAFETY: The fixed flags are the binding's NONE value used by the actual query for this allocation. The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplied ContextAllocation from a successfully prepared, owned WalletWorkspace with live writable contiguous backing of sufficient extent and alignment. The context extent is exclusively lent, with no overlapping access, fork or invalidation. The retained workspace account and armed ContextSession guard withhold reuse and completion from creation entry until destruction of the returned handle returns. Declaration and selected archive agreement, ordinary initialization and non-returning default fault handling are required; with valid flags and backing the returned pointer is non-null. No null fallback or other context operation is supplied.
+        // SAFETY: The fixed flags are the binding's NONE value used by the actual query for this allocation. The admitted construction caller, ReservationBatch::exercise_contexts, ReservationBatch::exercise_restoration or ReservationBatch::exercise_agreement, supplied ContextAllocation from a successfully prepared, owned WalletWorkspace with live writable contiguous backing of sufficient extent and alignment. The context extent is exclusively lent, with no overlapping access, fork or invalidation. The retained workspace account and armed ContextSession guard withhold reuse and completion from creation entry until destruction of the returned handle returns. Declaration and selected archive agreement, ordinary initialization and non-returning default fault handling are required; with valid flags and backing the returned pointer is non-null. No null fallback or other context operation is supplied.
         // (´cav:wdguide:custody-native-context-create´)
         let context = unsafe { context_preallocated_create(allocation, flags) };
         self.context = Some(context);
@@ -505,7 +593,7 @@ impl<'a> ContextSession<'a> {
         };
         self.state.state = ContextState::Randomizing;
         let context = handle.in_out();
-        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplies the fresh initialized seed from the same successfully prepared, owned workspace as this session's successfully created proper live context. context is the exclusive loan from the retained NativeContext::in_out; seed is a non-null ContextSeedIn covering the header's full 32-byte input in a disjoint region. Both regions remain backed in the current process throughout the call, with no overlapping access, fork, preparation, completion or other native work. The callbacks are unchanged, the account is Randomizing, and the handle and workspace remain retained until destruction returns. C reads the seed without retaining its pointer; custody extracts no pointer or byte copy. Declaration and selected archive agreement, the without-VERIFY build and non-returning default fault handling are required. Only result 1 records Randomized; no other result permits continuation or cleanup. No key use or further operation is supplied.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts, ReservationBatch::exercise_restoration or ReservationBatch::exercise_agreement, supplies the fresh initialized seed from the same successfully prepared, owned workspace as this session's successfully created proper live context. context is the exclusive loan from the retained NativeContext::in_out; seed is a non-null ContextSeedIn covering the header's full 32-byte input in a disjoint region. Both regions remain backed in the current process throughout the call, with no overlapping access, fork, preparation, completion or other native work. The callbacks are unchanged, the account is Randomizing, and the handle and workspace remain retained until destruction returns. C reads the seed without retaining its pointer; custody extracts no pointer or byte copy. Declaration and selected archive agreement, the without-VERIFY build and non-returning default fault handling are required. Only result 1 records Randomized; no other result permits continuation or cleanup. No key use or further operation is supplied.
         // (´cav:wdguide:custody-native-randomize´)
         let result = unsafe { context_randomize(context, seed) };
         if result != 1 {
@@ -515,10 +603,12 @@ impl<'a> ContextSession<'a> {
     }
 
     #[expect(unsafe_code, reason = "owned protected scalar validation")]
-    fn verify_scalar(&mut self, owner: &FullScalar) -> Result<bool, Error> {
+    fn verify_scalar(&mut self, owner: FullOrAgreement<'_>) -> Result<bool, Error> {
         if !matches!(
             self.state.state,
-            ContextState::Randomized | ContextState::RestoreFilled
+            ContextState::Randomized
+                | ContextState::RestoreFilled
+                | ContextState::AgreementInputValidated
         ) || self.context.is_none()
         {
             std::process::abort();
@@ -529,7 +619,7 @@ impl<'a> ContextSession<'a> {
         };
         self.state.state = ContextState::ScalarChecking;
         let context = handle.input();
-        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains the complete generated FullScalar or completely received FullScalar of the restoration exercise and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from FullScalar::scalar_in covering the initialized readable 32-byte field. Their protected backing is disjoint and remains live with no mutation, release, fork, conflicting access or other native work throughout the call and loans. The account is ScalarChecking and retains both owners until the call returns; the context remains owned until destruction returns. C retains neither input pointer and writes no caller output buffer. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. Only ordinary 0 or 1 records ScalarChecked; neither result supplies derivation, signing or a live wallet key.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts, ReservationBatch::exercise_restoration or ReservationBatch::exercise_agreement, retains this session's successfully created and randomized live context in the current process and, on the existing Full paths, the complete generated or completely received FullScalar or, on exercise_agreement, the complete generated or completely received AgreementScalar. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from the matching FullScalar::scalar_in or AgreementScalar::scalar_in selected by the private closed owner enum covering the initialized readable 32-byte field. Their protected backing is disjoint and remains live with no mutation, release, fork, conflicting access or other native work throughout the call and loans. The account is ScalarChecking and retains both owners until the call returns; the context remains owned until destruction returns. C retains neither input pointer and writes no caller output buffer. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. Only ordinary 0 or 1 records ScalarChecked; neither result supplies derivation, signing or a live wallet key.
         // (´cav:wdguide:custody-native-scalar-check´)
         let result = unsafe { ec_seckey_verify(context, scalar) };
         if result != 0 && result != 1 {
@@ -687,7 +777,10 @@ impl<'a> ContextSession<'a> {
     }
 
     #[expect(unsafe_code, reason = "owned protected public key creation")]
-    fn create_public(&mut self, owner: &FullScalar) -> Result<Option<CreatedPublic>, Error> {
+    fn create_public(
+        &mut self,
+        owner: FullOrAgreement<'_>,
+    ) -> Result<Option<CreatedPublic>, Error> {
         if self.state.state != ContextState::ScalarChecked || self.context.is_none() {
             std::process::abort();
         }
@@ -699,7 +792,7 @@ impl<'a> ContextSession<'a> {
         let output = slot.as_mut_ptr();
         let context = handle.input();
         self.state.state = ContextState::PublicCreating;
-        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains the same complete FullScalar that returned valid and this session's successfully created and randomized live context in the current process. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from FullScalar::scalar_in covering its initialized readable 32-byte field. output comes from the private MaybeUninit<PublicKey> slot and is non-null, aligned and writable for the binding's full PublicKey extent; no initialized Rust PublicKey is assumed. The three backing regions are disjoint and remain live with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is PublicCreating; both protected owners remain retained until actual ending and the context remains owned until destruction returns. C retains no pointer. Only result 1 permits serialization of this output; result 0 leaves no usable public object and no retry, and any other result aborts. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. No descriptor, key use or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts, ReservationBatch::exercise_restoration or ReservationBatch::exercise_agreement, retains this session's successfully created and randomized live context in the current process and the same complete owner that returned valid: FullScalar on the existing Full paths or AgreementScalar on exercise_agreement. context is borrowed through NativeContext::input with unchanged callbacks; scalar is the checked non-null ScalarIn from the matching FullScalar::scalar_in or AgreementScalar::scalar_in selected by the private closed owner enum covering its initialized readable 32-byte field. output comes from the private MaybeUninit<PublicKey> slot and is non-null, aligned and writable for the binding's full PublicKey extent; no initialized Rust PublicKey is assumed. The three backing regions are disjoint and remain live with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is PublicCreating; both protected owners remain retained until actual ending and the context remains owned until destruction returns. C retains no pointer. Only result 1 permits serialization of this output; result 0 leaves no usable public object and no retry, and any other result aborts. Declaration and selected archive agreement, the without-VERIFY build, the all-return residue account and non-returning default fault handling are required. No descriptor, key use or production permission follows.
         // (´cav:wdguide:custody-native-pubkey-create´)
         let result = unsafe { ec_pubkey_create(context, output, scalar) };
         match classify_public_create(result) {
@@ -731,7 +824,7 @@ impl<'a> ContextSession<'a> {
         let flags = secp256k1_sys::SECP256K1_SER_COMPRESSED;
         let context = handle.input();
         self.state.state = ContextState::PublicSerializing;
-        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplies the CreatedPublic produced only by result 1 of this path's creation and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; input is the non-null aligned pointer to that unchanged initialized PublicKey in its retained private slot. output is a distinct writable 33-byte array and output_len points to a separate aligned writable usize initialized to that exact capacity. flags is the binding's SECP256K1_SER_COMPRESSED. All extents remain backed for the call with no overlapping access, input mutation, fork, invalidation, completion or other native work. The account is PublicSerializing; C retains no pointer and the context remains owned until destruction returns. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. Only result 1 and the exact output length permit inspecting the compressed public bytes; any disagreement aborts with no partial output or completion claim. The serialization itself supplies no descriptor correspondence, signing or production permission.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts, ReservationBatch::exercise_restoration or ReservationBatch::exercise_agreement, supplies the CreatedPublic produced only by result 1 of this path's creation and retains this session's proper live context with unchanged callbacks in the current process. context is borrowed through NativeContext::input; input is the non-null aligned pointer to that unchanged initialized PublicKey in its retained private slot. output is a distinct writable 33-byte array and output_len points to a separate aligned writable usize initialized to that exact capacity. flags is the binding's SECP256K1_SER_COMPRESSED. All extents remain backed for the call with no overlapping access, input mutation, fork, invalidation, completion or other native work. The account is PublicSerializing; C retains no pointer and the context remains owned until destruction returns. Declaration and selected archive agreement, the without-VERIFY build, the all-return account and non-returning default fault handling are required. Only result 1 and the exact output length permit inspecting the compressed public bytes; any disagreement aborts with no partial output or completion claim. The serialization itself supplies no descriptor correspondence, signing or production permission.
         // (´cav:wdguide:custody-native-pubkey-serialize´)
         let result = unsafe { ec_pubkey_serialize(context, output, output_len, input, flags) };
         if !serialized_public_complete(result, length) {
@@ -816,7 +909,7 @@ impl<'a> ContextSession<'a> {
     }
 
     #[expect(unsafe_code, reason = "bounded compressed public key parsing")]
-    fn parse_full(&mut self, encoded: &[u8; 33]) -> bool {
+    fn parse_full(&mut self, encoded: &[u8; 33]) -> (bool, Option<ParsedAgreementPoint>) {
         let entry = self.state.state;
         if !full_parse_entry(entry) {
             std::process::abort();
@@ -825,12 +918,17 @@ impl<'a> ContextSession<'a> {
             if entry == ContextState::EcdsaSerialized {
                 std::process::abort();
             }
-            self.state.state = if entry == ContextState::RestoreFullSelected {
+            self.state.state = if matches!(
+                entry,
+                ContextState::RestoreFullSelected | ContextState::AgreementSelectedPublic
+            ) {
                 ContextState::RestorePublicRefused
+            } else if entry == ContextState::AgreementInputSelected {
+                ContextState::AgreementInputRefused
             } else {
                 ContextState::FullParseRefused
             };
-            return false;
+            return (false, None);
         }
         let Some(handle) = self.context.as_mut() else {
             std::process::abort();
@@ -841,14 +939,19 @@ impl<'a> ContextSession<'a> {
         let input = encoded.as_ptr();
         let input_len = encoded.len();
         self.state.state = ContextState::FullParsing;
-        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains this session's successfully created and randomized proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input points to the complete initialized readable public 33-byte array with prefix 0x02 or 0x03 and input_len is its exact length; invalid point data is permitted, not an invalid pointer. output is a distinct non-null aligned writable MaybeUninit<PublicKey> slot of the binding's full extent. Context, input and output remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is FullParsing; C retains no pointer and the context remains owned until destruction returns. The output is discarded unread on both ordinary results. On exercise_contexts, in the control phase only result 0 records FullControlRefused; unexpected acceptance aborts. In the derived phase result 0 records destroy-only FullParseRefused and result 1 records destroy-only FullParsed. On exercise_restoration, the selected-public phase occurs before destination acquisition: ordinary 0 records destroy-only RestorePublicRefused and ordinary 1 records RestorePublicValidated, with no retry after refusal. A result outside 0 or 1 aborts. Declaration and selected archive agreement, the without-VERIFY build, all-return and separately examined non-returning default callback handling are required. Only exercise_restoration's selected-public result 1 permits the matching protected fill; no descriptor correspondence or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts, ReservationBatch::exercise_restoration or ReservationBatch::exercise_agreement, retains this session's successfully created and randomized proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input points to the complete initialized readable public 33-byte array with prefix 0x02 or 0x03 and input_len is its exact length; invalid point data is permitted, not an invalid pointer. output is a distinct non-null aligned writable MaybeUninit<PublicKey> slot of the binding's full extent. Context, input and output remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is FullParsing; C retains no pointer and the context remains owned until destruction returns. The output is discarded unread on both ordinary results except that exercise_agreement retains only its agreement-input result-1 slot as an unchanged initialized ParsedAgreementPoint for ECDH. Its selected-public output remains discarded. On exercise_contexts, in the control phase only result 0 records FullControlRefused; unexpected acceptance aborts. In the derived phase result 0 records destroy-only FullParseRefused and result 1 records destroy-only FullParsed. On exercise_restoration, the selected-public phase occurs before destination acquisition: ordinary 0 records destroy-only RestorePublicRefused and ordinary 1 records RestorePublicValidated, with no retry after refusal. On exercise_agreement its public phases precede scalar lending, with no retry after refusal: in the agreement-input phase 0 records destroy-only AgreementInputRefused, in the selected-public phase 0 records destroy-only RestorePublicRefused as on exercise_restoration, and 1 records the corresponding public-validation proof. A result outside 0 or 1 aborts. Declaration and selected archive agreement, the without-VERIFY build, all-return and separately examined non-returning default callback handling are required. Only a selected-public result 1 on exercise_restoration or exercise_agreement permits that path's matching protected fill; no descriptor correspondence or production permission follows.
         // (´cav:wdguide:custody-native-full-parse´)
         let result = unsafe { ec_pubkey_parse(context, output, input, input_len) };
         let Some((state, accepted)) = classify_public_parse_result(entry, result) else {
             std::process::abort();
         };
         self.state.state = state;
-        accepted
+        let point = if accepted && entry == ContextState::AgreementInputSelected {
+            Some(ParsedAgreementPoint { slot })
+        } else {
+            None
+        };
+        (accepted, point)
     }
 
     #[expect(unsafe_code, reason = "bounded x-only public key parsing")]
@@ -875,6 +978,40 @@ impl<'a> ContextSession<'a> {
         accepted
     }
 
+    #[expect(unsafe_code, reason = "owned protected hashed key agreement")]
+    fn agree(
+        &mut self,
+        owner: &AgreementScalar,
+        parsed: &ParsedAgreementPoint,
+        result_owner: &mut AgreementResult,
+    ) -> Result<bool, Error> {
+        if self.state.state != ContextState::AgreementMatched {
+            std::process::abort();
+        }
+        let scalar = owner.scalar_in()?;
+        let output = result_owner.output()?;
+        let point = parsed.as_ptr();
+        let Some(handle) = self.context.as_mut() else {
+            std::process::abort();
+        };
+        let context = handle.input();
+        self.state.state = ContextState::AgreementComputing;
+        // SAFETY: The sole construction caller ReservationBatch::exercise_agreement retains this session's successfully created and randomized proper context with unchanged callbacks in the current process, a complete AgreementScalar whose scalar check returned 1 and whose public association is established, and the unchanged result-1 ParsedAgreementPoint from full compressed parsing. context is borrowed through NativeContext::input; scalar is the checked non-null ScalarIn from AgreementScalar::scalar_in for its initialized readable 32-byte field. point is the non-null aligned pointer to the initialized PublicKey in the retained public slot. output is an exclusive non-null writable protected AgreementOut of exactly 32 bytes. All regions remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or concurrent native work throughout the call. None and null data select only the examined context-aware SHA-256 compressed-point branch. The account is AgreementComputing; no consumer code runs in these loans and C retains no pointer. Only result 1 records AgreementComputed; ordinary 0 records destroy-only AgreementRefused and withholds output without retry, even if bytes were written. Any other result aborts. All loans end before actual context destruction, and only its return permits this path's result loan. Declaration and selected archive agreement, the without-VERIFY all-return and residue account and each independently examined nonreturning Rust default callback precede execution. No signing, raw-point output, production use or composition integration follows.
+        // (´cav:wdguide:agreement-ecdh´)
+        let result = unsafe { ecdh(context, output, point, scalar, None, std::ptr::null_mut()) };
+        match result {
+            1 => {
+                self.state.state = ContextState::AgreementComputed;
+                Ok(true)
+            }
+            0 => {
+                self.state.state = ContextState::AgreementRefused;
+                Ok(false)
+            }
+            _ => std::process::abort(),
+        }
+    }
+
     #[expect(unsafe_code, reason = "owned preallocated context destruction")]
     fn destroy(mut self) {
         if !context_state_can_destroy(self.state.state) {
@@ -884,7 +1021,7 @@ impl<'a> ContextSession<'a> {
         let Some(context) = self.context.take() else {
             std::process::abort();
         };
-        // SAFETY: This consumes the sole NativeContext returned by this session's successful preallocated creation, with unchanged callbacks and live retained backing in the current process. The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, has ended all other loans and native work; there is no conflicting access, fork or invalidation. The retained account is Destroying and prevents reuse, erasure or release until this call returns. The context is proper, not static, cloned, already destroyed or allocated by another constructor. Declaration and selected archive agreement and non-returning default fault handling are required. Only ordinary return records Ended; no retry or cleanup claim follows a callback, panic or non-return.
+        // SAFETY: This consumes the sole NativeContext returned by this session's successful preallocated creation, with unchanged callbacks and live retained backing in the current process. The admitted construction caller, ReservationBatch::exercise_contexts, ReservationBatch::exercise_restoration or ReservationBatch::exercise_agreement, has ended all other loans and native work; there is no conflicting access, fork or invalidation. The retained account is Destroying and prevents reuse, erasure or release until this call returns. The context is proper, not static, cloned, already destroyed or allocated by another constructor. Declaration and selected archive agreement and non-returning default fault handling are required. Only ordinary return records Ended; no retry or cleanup claim follows a callback, panic or non-return.
         // (´cav:wdguide:custody-native-context-destroy´)
         unsafe { context_preallocated_destroy(context) };
         self.state.state = ContextState::Ended;
@@ -942,6 +1079,70 @@ struct ReservationEnding {
     source: Option<Error>,
     accounts: Vec<CompletionAccount>,
     unconfirmed: bool,
+}
+
+// The subject is a construction identity, not a provisional descriptor tag.
+struct AgreementSubject {
+    selected_public: Option<[u8; 33]>,
+    point: Vec<u8>,
+    operation: u64,
+}
+
+struct AgreementRequest<'a, 'b> {
+    protection: &'a KeyProtection,
+    subject: &'a AgreementSubject,
+    operation: u64,
+    point: &'a [u8],
+    half: Option<&'a mut StdUnixReadHalf<'b>>,
+}
+
+#[derive(Default)]
+struct AgreementConstruction {
+    phase: Option<ContextState>,
+    rest_failure: Option<RestFailure>,
+    cause: Option<crate::values::CustodyCause>,
+    input_accepted: bool,
+    selected_accepted: Option<bool>,
+    transfer: Option<TransferReport>,
+    scalar_valid: Option<bool>,
+    correspondence: Option<bool>,
+    derived_public: Option<[u8; 33]>,
+    computed: Option<bool>,
+    delivered: bool,
+    digest_matches: Option<bool>,
+    ended_before_completion: bool,
+}
+
+struct AgreementEnding {
+    report: AgreementConstruction,
+    batch: ReservationEnding,
+    scalar_completion: Option<Completion>,
+    scalar_failure: Option<(Error, Completion)>,
+    result_completion: Option<Completion>,
+    result_failure: Option<(Error, Completion)>,
+    source: Option<Error>,
+}
+
+struct DeliveryGuard {
+    armed: bool,
+}
+
+impl DeliveryGuard {
+    fn new() -> Self {
+        Self { armed: true }
+    }
+
+    fn end(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            std::process::abort();
+        }
+    }
 }
 
 enum ScalarAcquisition {
@@ -1176,7 +1377,7 @@ impl ReservationBatch {
                 let mut keypair = keypair;
                 let checked = match scalar.as_ref() {
                     Some(ConstructionScalarRef::Full(owner)) => {
-                        match session.verify_scalar(owner) {
+                        match session.verify_scalar(FullOrAgreement::Full(owner)) {
                             Ok(valid) => Some(valid),
                             Err(error) => break 'operation Err(error),
                         }
@@ -1194,7 +1395,7 @@ impl ReservationBatch {
                     if valid {
                         match scalar.as_ref() {
                             Some(ConstructionScalarRef::Full(owner)) => {
-                                match session.create_public(owner) {
+                                match session.create_public(FullOrAgreement::Full(owner)) {
                                     Ok(Some(created)) => {
                                         report.created = Some(true);
                                         let compressed = session.serialize_public(created);
@@ -1212,9 +1413,9 @@ impl ReservationBatch {
                                                 let mut control = [0xff; 33];
                                                 control[0] = 0x02;
                                                 report.control_refused =
-                                                    Some(!session.parse_full(&control));
+                                                    Some(!session.parse_full(&control).0);
                                                 report.parsed =
-                                                    Some(session.parse_full(&compressed));
+                                                    Some(session.parse_full(&compressed).0);
                                             }
                                             Ok(None) => report.signed = Some(false),
                                             Err(error) => break 'operation Err(error),
@@ -1330,7 +1531,7 @@ impl ReservationBatch {
             ) {
                 (KeyType::FullV1, Program::EcdsaV1, PublicData::FullPoint33(bytes)) => {
                     session.select_restoration(KeyType::FullV1);
-                    session.parse_full(bytes)
+                    session.parse_full(bytes).0
                 }
                 (KeyType::XOnlyV1, Program::Bip340V1, PublicData::XOnly32(bytes)) => {
                     session.select_restoration(KeyType::XOnlyV1);
@@ -1419,7 +1620,7 @@ impl ReservationBatch {
             session.record_restoration_fill(true);
             match scalar {
                 ScalarAcquisition::AcquiredFull(owner) => {
-                    let valid = match session.verify_scalar(owner) {
+                    let valid = match session.verify_scalar(FullOrAgreement::Full(owner)) {
                         Ok(valid) => valid,
                         Err(error) => break 'operation Err(error),
                     };
@@ -1428,7 +1629,7 @@ impl ReservationBatch {
                         report.restore_cause = Some(crate::values::CustodyCause::InvalidScalar);
                         break 'operation Ok(());
                     }
-                    match session.create_public(owner) {
+                    match session.create_public(FullOrAgreement::Full(owner)) {
                         Ok(Some(created)) => {
                             report.created = Some(true);
                             let encoded = session.serialize_public(created);
@@ -1511,6 +1712,259 @@ impl ReservationBatch {
         report.ended_before_completion = Some(entry.context.state == ContextState::Ended);
         operation?;
         Ok(report)
+    }
+
+    // No caller until the executing extension (´verif:wdguide:agreement-native´).
+    #[expect(dead_code, reason = "joined before its executing test extension")]
+    async fn exercise_agreement<F>(
+        mut self,
+        protection: &KeyProtection,
+        subject: &AgreementSubject,
+        operation: u64,
+        point: &[u8],
+        half: Option<&mut StdUnixReadHalf<'_>>,
+        visitor: F,
+    ) -> AgreementEnding
+    where
+        F: for<'a> FnOnce(AgreementResultLoan<'a>) -> bool,
+    {
+        let mut report = AgreementConstruction::default();
+        let mut scalar = None;
+        let mut scalar_failure = None;
+        let mut result_owner = None;
+        let mut result_failure = None;
+        let mut source = None;
+        if self.cause.is_none() {
+            match AgreementResult::acquire(protection) {
+                Ok(owner) => result_owner = Some(owner),
+                Err(failure) => result_failure = Some(failure),
+            }
+        }
+        if let Some(result) = result_owner.as_mut() {
+            let outcome = self
+                .agreement_operation(
+                    AgreementRequest {
+                        protection,
+                        subject,
+                        operation,
+                        point,
+                        half,
+                    },
+                    &mut scalar,
+                    &mut scalar_failure,
+                    result,
+                    &mut report,
+                    visitor,
+                )
+                .await;
+            if let Err(error) = outcome {
+                source = Some(error);
+            }
+        }
+        let scalar_completion = scalar.map(AgreementScalar::complete);
+        let scalar_failure = scalar_failure.map(|failure: AcquisitionFailure| {
+            let cause = failure.cause();
+            (cause, failure.complete())
+        });
+        let result_completion = result_owner.map(AgreementResult::complete);
+        let result_failure = result_failure.map(|failure: AcquisitionFailure| {
+            let cause = failure.cause();
+            (cause, failure.complete())
+        });
+        AgreementEnding {
+            report,
+            batch: self.complete(),
+            scalar_completion,
+            scalar_failure,
+            result_completion,
+            result_failure,
+            source,
+        }
+    }
+
+    #[expect(
+        clippy::drop_non_drop,
+        reason = "end the parsed loan before context destruction"
+    )]
+    async fn agreement_operation<F>(
+        &mut self,
+        request: AgreementRequest<'_, '_>,
+        scalar: &mut Option<AgreementScalar>,
+        scalar_failure: &mut Option<AcquisitionFailure>,
+        result_owner: &mut AgreementResult,
+        report: &mut AgreementConstruction,
+        visitor: F,
+    ) -> Result<(), Error>
+    where
+        F: for<'a> FnOnce(AgreementResultLoan<'a>) -> bool,
+    {
+        let AgreementRequest {
+            protection,
+            subject,
+            operation,
+            point,
+            half,
+        } = request;
+        if self.workspaces.len() != 1 {
+            std::process::abort();
+        }
+        if subject.operation != operation || subject.point.as_slice() != point {
+            report.phase = Some(ContextState::AgreementInputRefused);
+            report.rest_failure = Some(RestFailure::new(
+                RestPhase::Transfer,
+                RestCause::ProtocolMismatch,
+            ));
+            return Ok(());
+        }
+        let Ok(point): Result<&[u8; 33], _> = point.try_into() else {
+            report.phase = Some(ContextState::AgreementInputRefused);
+            return Ok(());
+        };
+        if !compressed_prefix_valid(point[0]) {
+            report.phase = Some(ContextState::AgreementInputRefused);
+            return Ok(());
+        }
+        let entry = &mut self.workspaces[0];
+        entry.context.require_fresh();
+        let (allocation, seed, _, _) = entry.owner.prepare()?.into_parts();
+        let mut session = ContextSession::new(&mut entry.context);
+        session.create(allocation);
+        #[cfg(test)]
+        if matches!(CONTEXT_FAULT.get(), ContextFault::ForgetAfterLive) {
+            std::mem::forget(session);
+            return Ok(());
+        }
+        session.randomize(seed);
+        session.select_agreement_input();
+        let (accepted, parsed) = session.parse_full(point);
+        report.input_accepted = accepted;
+        let operation_result: Result<(), Error> = 'operation: {
+            if !accepted {
+                break 'operation Ok(());
+            }
+            if let Some(selected) = subject.selected_public.as_ref() {
+                session.select_agreement_public();
+                let (accepted, _) = session.parse_full(selected);
+                report.selected_accepted = Some(accepted);
+                if !accepted {
+                    report.cause = Some(crate::values::CustodyCause::InvalidStoredState);
+                    break 'operation Ok(());
+                }
+            }
+            *scalar = match subject.selected_public {
+                Some(_) => match AgreementScalar::restoration_destination(protection) {
+                    Ok(owner) => Some(owner),
+                    Err(failure) => {
+                        *scalar_failure = Some(failure);
+                        break 'operation Ok(());
+                    }
+                },
+                None => match AgreementScalar::generate(protection) {
+                    Ok(owner) => Some(owner),
+                    Err(failure) => {
+                        *scalar_failure = Some(failure);
+                        break 'operation Ok(());
+                    }
+                },
+            };
+            if subject.selected_public.is_some() {
+                let Some(half) = half else {
+                    std::process::abort();
+                };
+                let Some(owner) = scalar.as_mut() else {
+                    std::process::abort();
+                };
+                let mut inbound = match owner.inbound() {
+                    Ok(inbound) => inbound,
+                    Err(error) => break 'operation Err(error),
+                };
+                let transfer = inbound.read_from(half).await;
+                report.transfer = Some(transfer);
+                match transfer.outcome() {
+                    TransferOutcome::Complete if transfer.accepted() == 32 => {}
+                    TransferOutcome::Complete => break 'operation Err(Error::Size),
+                    TransferOutcome::Incomplete => {
+                        report.rest_failure = Some(RestFailure::new(
+                            RestPhase::Transfer,
+                            RestCause::TransferIncomplete,
+                        ));
+                        report.cause = Some(crate::values::CustodyCause::InvalidStoredState);
+                        session.record_restoration_fill(false);
+                        break 'operation Ok(());
+                    }
+                    TransferOutcome::ProtocolMismatch => {
+                        report.rest_failure = Some(RestFailure::new(
+                            RestPhase::Transfer,
+                            RestCause::ProtocolMismatch,
+                        ));
+                        session.record_restoration_fill(false);
+                        break 'operation Ok(());
+                    }
+                    TransferOutcome::OwnershipRefused => {
+                        report.cause = Some(crate::values::CustodyCause::Protection);
+                        session.record_restoration_fill(false);
+                        break 'operation Ok(());
+                    }
+                }
+                session.record_restoration_fill(true);
+            }
+            let Some(owner) = scalar.as_ref() else {
+                std::process::abort();
+            };
+            let valid = match session.verify_scalar(FullOrAgreement::Agreement(owner)) {
+                Ok(valid) => valid,
+                Err(error) => break 'operation Err(error),
+            };
+            report.scalar_valid = Some(valid);
+            if !valid {
+                report.cause = Some(crate::values::CustodyCause::InvalidScalar);
+                break 'operation Ok(());
+            }
+            let created = match session.create_public(FullOrAgreement::Agreement(owner)) {
+                Ok(created) => created,
+                Err(error) => break 'operation Err(error),
+            };
+            let Some(created) = created else {
+                report.cause = Some(crate::values::CustodyCause::InvalidScalar);
+                break 'operation Ok(());
+            };
+            let encoded = session.serialize_public(created);
+            if subject.selected_public.is_none() {
+                report.derived_public = Some(encoded);
+            }
+            let matched = subject
+                .selected_public
+                .is_none_or(|selected| selected == encoded);
+            report.correspondence = Some(matched);
+            session.record_agreement_match(matched);
+            if !matched {
+                report.cause = Some(crate::values::CustodyCause::PublicMismatch);
+                break 'operation Ok(());
+            }
+            let Some(point) = parsed.as_ref() else {
+                std::process::abort();
+            };
+            report.computed = Some(match session.agree(owner, point, result_owner) {
+                Ok(computed) => computed,
+                Err(error) => break 'operation Err(error),
+            });
+            Ok(())
+        };
+        report.phase = Some(session.state.state);
+        drop(parsed);
+        session.destroy();
+        report.ended_before_completion = entry.context.state == ContextState::Ended;
+        operation_result?;
+        if report.computed == Some(true) {
+            let mut guard = DeliveryGuard::new();
+            let delivery = result_owner.lend(|loan| {
+                report.digest_matches = Some(visitor(loan));
+            });
+            guard.end();
+            delivery?;
+            report.delivered = true;
+        }
+        Ok(())
     }
 
     fn complete(self) -> ReservationEnding {
@@ -2325,6 +2779,7 @@ mod tests {
         assert_eq!(classify_bip340_sign(-1), None);
         for state in [
             ContextState::Randomized,
+            ContextState::AgreementMatched,
             ContextState::RestoreFullSelected,
             ContextState::RestoreXOnlySelected,
             ContextState::RestorePublicRefused,
@@ -2549,6 +3004,15 @@ mod tests {
             ContextState::Live,
             ContextState::Randomizing,
             ContextState::Randomized,
+            ContextState::AgreementInputSelected,
+            ContextState::AgreementInputValidated,
+            ContextState::AgreementInputRefused,
+            ContextState::AgreementSelectedPublic,
+            ContextState::AgreementMatched,
+            ContextState::AgreementCorrespondenceRefused,
+            ContextState::AgreementComputing,
+            ContextState::AgreementComputed,
+            ContextState::AgreementRefused,
             ContextState::RestoreFullSelected,
             ContextState::RestoreXOnlySelected,
             ContextState::RestorePublicRefused,
@@ -2802,6 +3266,7 @@ mod tests {
             assert!(public.transfer.is_none());
             assert!(public.validity.is_none());
         } else if case.ends_with("wrong-ref") {
+            assert_eq!(public.restore_cause, None);
             assert_eq!(
                 public.rest_failure,
                 Some(RestFailure::new(
@@ -2831,12 +3296,14 @@ mod tests {
             assert_eq!(transfer.accepted(), 32);
             if case.ends_with("zero") || case.ends_with("-n") {
                 assert_eq!(public.validity, Some(false));
+                assert_eq!(public.rest_failure, None);
                 assert_eq!(
                     public.restore_cause,
                     Some(crate::values::CustodyCause::InvalidScalar)
                 );
             } else if case.ends_with("mismatch") || case == "F-neg" {
                 assert_eq!(public.validity, Some(true));
+                assert_eq!(public.rest_failure, None);
                 assert!(public.restore_phase == Some(mismatch_state));
                 assert_eq!(
                     public.restore_cause,
@@ -2845,6 +3312,7 @@ mod tests {
             } else {
                 assert_eq!(public.validity, Some(true));
                 assert_eq!(public.restore_cause, None);
+                assert_eq!(public.rest_failure, None);
             }
         }
     }

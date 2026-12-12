@@ -31,6 +31,7 @@ FUNCTIONS = (
     "ecdsa_sign",
     "ecdsa_signature_serialize_compact",
     "schnorrsig_sign32",
+    "ecdh",
 )
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -68,7 +69,7 @@ class NativeRepresentation(unittest.TestCase):
                    for path in sorted((sys_source / "depend/secp256k1/include").glob("*.h"))}
         operand_names = ("ContextAllocation", "ContextIn", "ContextInOut", "ContextSeedIn",
                          "ScalarIn", "KeypairIn", "KeypairOut", "EcdsaAdditionalIn",
-                         "Bip340AuxIn", "NativeContext")
+                         "Bip340AuxIn", "AgreementOut", "NativeContext")
         operands = {}
         for name in operand_names:
             match = re.search(r"pub struct " + name + r"<'a>\s*\{(.*?)\n\}", memory, re.DOTALL)

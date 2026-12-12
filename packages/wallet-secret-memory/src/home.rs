@@ -196,6 +196,7 @@ impl Protection {
         verify_process().map_err(|cause| WalletFailure::new(cause, None))?;
         let len = match role {
             WalletRole::Scalar => crate::wallet_key::page_charge(32, self.page),
+            WalletRole::AgreementResult => crate::wallet_key::page_charge(32, self.page),
             WalletRole::Workspace(layout) => layout.charge(self.page),
         }
         .map_err(|cause| WalletFailure::new(cause, None))?;
@@ -434,6 +435,14 @@ impl Home {
         self.checked_bytes()?.get_mut(..32).ok_or(Error::Size)
     }
 
+    pub(crate) fn agreement_result_mut(&mut self) -> Result<&mut [u8; 32], Error> {
+        self.checked_bytes()?
+            .get_mut(..32)
+            .ok_or(Error::Size)?
+            .try_into()
+            .map_err(|_| Error::Size)
+    }
+
     pub(crate) fn scalar_region(&self, complete: bool) -> Result<&[u8], Error> {
         if !complete {
             return Err(Error::Size);
@@ -455,7 +464,7 @@ impl Home {
         if self.pointer.is_null() {
             return Err(Error::Mapping);
         }
-        // SAFETY: This method checked that the mapping is unreleased, belongs to this process and has a non-null pointer, with no intervening fork or mapping invalidation. The original readable anonymous allocation is initialized, has u8 alignment and a full length within one allocation and isize::MAX. The sole caller home::Home::scalar_region returns only the checked 32-byte scalar subrange and is called only by wallet_key::FullScalar::scalar_in, wallet_key::FullScalar::scalar_equal, wallet_key::XOnlyScalar::scalar_in and wallet_key::XOnlyScalar::scalar_equal for complete scalar fields; workspace and credential homes are excluded. The shared self borrow bounds the slice lifetime; those callers exclude mutation, native writes and release for that lifetime, while other shared reads may coexist.
+        // SAFETY: This method checked that the mapping is unreleased, belongs to this process and has a non-null pointer, with no intervening fork or mapping invalidation. The original readable anonymous allocation is initialized, has u8 alignment and a full length within one allocation and isize::MAX. The sole caller home::Home::scalar_region returns only the checked 32-byte scalar subrange and is called only by wallet_key::FullScalar::scalar_in, wallet_key::FullScalar::scalar_equal, wallet_key::XOnlyScalar::scalar_in, wallet_key::XOnlyScalar::scalar_equal and wallet_key::AgreementScalar::scalar_in for complete scalar fields; result, workspace and credential homes are excluded. The shared self borrow bounds the slice lifetime; those callers exclude mutation, native writes and release for that lifetime, while other shared reads may coexist.
         // (´cav:wdguide:memory-site-readonly´)
         let view = unsafe { std::slice::from_raw_parts(self.pointer.cast(), self.len) };
         Ok(view)
@@ -599,6 +608,7 @@ pub(crate) struct WalletFailure {
 
 pub(crate) enum WalletRole<'a> {
     Scalar,
+    AgreementResult,
     Workspace(&'a crate::wallet_key::NativeLayout),
 }
 

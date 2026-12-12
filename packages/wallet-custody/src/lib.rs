@@ -203,6 +203,31 @@
 //! fn full(_: &FullScalar) {}
 //! fn interchange(owner: &XOnlyScalar) { full(owner); }
 //! ```
+//!
+//! Agreement inputs and output loans stay separate from signing and completion
+//! (´verif:wdguide:agreement-construction´).
+//!
+//! ```compile_fail,E0308
+//! use wallet_secret_memory::wallet_key::{AgreementScalar, FullScalar};
+//! fn sign(_: &FullScalar) {}
+//! fn interchange(owner: &AgreementScalar) { sign(owner); }
+//! ```
+//!
+//! ```compile_fail,E0505
+//! use wallet_secret_memory::wallet_key::AgreementResult;
+//! fn finish(mut owner: AgreementResult) {
+//!     let output = owner.output().unwrap();
+//!     let _ = owner.complete();
+//!     drop(output);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::AgreementOut;
+//! fn transfer(loan: AgreementOut<'static>) {
+//!     std::thread::spawn(move || drop(loan));
+//! }
+//! ```
 
 #[allow(
     dead_code,
