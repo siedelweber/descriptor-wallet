@@ -2,7 +2,7 @@
 
 **Preamble (The reason for a custodian)** · `pref:wwallet:vision` This record argues the wallet's purpose from (`goal:wframe:descriptor-custody`): making a continuing key usable through a public description while keeping its secret handling in one examinable custody boundary. It connects the descriptor, signing and custody meanings of (`guide:wwallet:concept`), including the separately admitted agreement design, without choosing mechanisms or granting use. Its closing recalls point to the records that settle choices; this vision makes no Decision and adopts no invariant.
 
-**Preview (From the centre to governing reasons)** · `preview:wwallet:vision-principles` [principles.md](principles.md) derives the wallet's proposed governing principles from this centre and traces the invariants to their grounds (`guide:wwallet:principles`). Its single adoption proposal keeps the argument for the set distinct from the existing authority of each cited record.
+**Preview (From the centre to governing reasons)** · `preview:wwallet:vision-principles` [principles.md](principles.md) derives the wallet's governing principles from this centre and traces the invariants to their grounds (`guide:wwallet:principles`). (`dec:wwallet:principles-adoption`) adopts the set with its caveats, leaving each cited record's own authority and scope unchanged.
 
 ## A continuing key, an accountable use · `sec:wwallet:vision-centre`
 
