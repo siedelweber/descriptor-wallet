@@ -1294,7 +1294,7 @@ fn stop_finished(state: StopState) -> Option<Next> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         FrozenCustodyRequest, GenerationSpec,
@@ -2916,6 +2916,18 @@ mod tests {
         );
         assert_eq!(result.next, Next::Work(WorkKind::Load));
         result
+    }
+
+    // The existing reducer supplies both Load associations for construction-only restoration tests (´verif:wdguide:custody-native-restoration´).
+    pub(crate) fn restoration_load_associations(
+        descriptor: Descriptor,
+    ) -> (Transition, RestRef, RestRef) {
+        let matching = reference();
+        let non_matching = RestRef {
+            generation: matching.generation + 1,
+            ..matching
+        };
+        (load_work(descriptor), matching, non_matching)
     }
 
     fn resolve_work(descriptor: Descriptor) -> Transition {

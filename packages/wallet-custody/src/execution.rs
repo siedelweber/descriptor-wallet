@@ -908,8 +908,6 @@ struct PublicConstruction {
 }
 
 impl ScalarConstruction {
-    // No caller until the executing test extension (´verif:wdguide:custody-native-restoration´).
-    #[expect(dead_code, reason = "joined before its executing test extension")]
     async fn restore(
         descriptor: Descriptor,
         transition: &Transition,
@@ -2441,5 +2439,389 @@ mod tests {
         assert_eq!(ending.accounts[0].slot, 0);
         assert_eq!(ending.accounts[1].slot, 1);
         assert_eq!(ending.accounts[2].slot, 2);
+    }
+
+    // BIP-32 vector 1 master, source SHA-256 e5e00a8289db2f681052cf24a745320afc225e66b25d1e489a7c884d2fc7f11f.
+    // BIP-340 vectors 0-3, source SHA-256 34c9d1d9c3a88d524bc80778540dc43f8306ec249a7485293063c376db851c2d.
+    // These public test vectors are pinned in (´fact:wdguide:custody-native-restoration-vectors´).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn restoration_hex<const N: usize>(text: &str) -> [u8; N] {
+        assert_eq!(text.len(), N * 2);
+        std::array::from_fn(|index| {
+            u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap()
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn restoration_vector(case: &str) -> (Descriptor, [u8; 32]) {
+        let full_public = "0339A36013301597DAEF41FBE593A02CC513D0B55527EC2DF1050E2E8FF49C85C2";
+        let x0_public = "F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9";
+        let (full, public, scalar) = match case {
+            "F" | "F-partial" | "F-wrong-ref" => (
+                true,
+                full_public,
+                "E8F32E723DECF4051AEFAC8E2C93C9C5B214313817CDB01A1494B917C8436B35",
+            ),
+            "F-neg" => (
+                true,
+                full_public,
+                "170CD18DC2130BFAE5105371D36C3639089AABAE977AF021AB3DA57507F2D60C",
+            ),
+            "X0" | "X0-partial" | "X0-wrong-ref" => (
+                false,
+                x0_public,
+                "0000000000000000000000000000000000000000000000000000000000000003",
+            ),
+            "X0-neg" => (
+                false,
+                x0_public,
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD036413E",
+            ),
+            "X0-mismatch" => (
+                false,
+                x0_public,
+                "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF",
+            ),
+            "X1" => (
+                false,
+                "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
+                "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF",
+            ),
+            "X2" => (
+                false,
+                "DD308AFEC5777E13121FA72B9CC1B7CC0139715309B086C960E18FD969774EB8",
+                "C90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B14E5C9",
+            ),
+            "X3" => (
+                false,
+                "25D1DFF95105F5253C4022F628A996AD3A0D95FBF21D468A1B33F8C160D8F517",
+                "0B432B2677937381AEF05BB02A66ECD012773062CF3FA2549E44F58ED2401710",
+            ),
+            "F-zero" | "X0-zero" => (
+                case.starts_with('F'),
+                if case.starts_with('F') {
+                    full_public
+                } else {
+                    x0_public
+                },
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+            "F-n" | "X0-n" => (
+                case.starts_with('F'),
+                if case.starts_with('F') {
+                    full_public
+                } else {
+                    x0_public
+                },
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
+            ),
+            "F-invalid-public" => (
+                true,
+                "02FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                "E8F32E723DECF4051AEFAC8E2C93C9C5B214313817CDB01A1494B917C8436B35",
+            ),
+            "X0-invalid-public" => (
+                false,
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                "0000000000000000000000000000000000000000000000000000000000000003",
+            ),
+            _ => panic!("unknown restoration case"),
+        };
+        let descriptor = if full {
+            Descriptor::decode(
+                b"single-key/v1",
+                b"secp256k1-full/v1",
+                &[1, 1],
+                &restoration_hex::<33>(public),
+            )
+            .unwrap()
+        } else {
+            Descriptor::decode(
+                b"single-key/v1",
+                b"secp256k1-xonly/v1",
+                &[1, 2],
+                &restoration_hex::<32>(public),
+            )
+            .unwrap()
+        };
+        (descriptor, restoration_hex::<32>(scalar))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn run_restoration_case(case: &str, budget: usize) {
+        use std::{
+            io::{Read as _, Write as _},
+            net::Shutdown,
+            os::unix::net::UnixStream,
+        };
+
+        if case.starts_with("malformed-") {
+            let public = restoration_hex::<33>(
+                "0339A36013301597DAEF41FBE593A02CC513D0B55527EC2DF1050E2E8FF49C85C2",
+            );
+            let refused = match case {
+                "malformed-tag" => {
+                    Descriptor::decode(b"unknown/v1", b"secp256k1-full/v1", &[1, 1], &public)
+                }
+                "malformed-combination" => {
+                    Descriptor::decode(b"single-key/v1", b"secp256k1-full/v1", &[1, 2], &public)
+                }
+                "malformed-length" => Descriptor::decode(
+                    b"single-key/v1",
+                    b"secp256k1-full/v1",
+                    &[1, 1],
+                    &public[..32],
+                ),
+                "malformed-prefix" => {
+                    let mut malformed = public;
+                    malformed[0] = 4;
+                    Descriptor::decode(b"single-key/v1", b"secp256k1-full/v1", &[1, 1], &malformed)
+                }
+                _ => panic!("unknown malformed restoration case"),
+            };
+            assert!(refused.is_err());
+            println!("custody restoration case completed: {case}");
+            return;
+        }
+        let (descriptor, scalar) = restoration_vector(case);
+        let (transition, matching, non_matching) =
+            crate::transitions::tests::restoration_load_associations(descriptor);
+        let reference = if case.ends_with("wrong-ref") {
+            non_matching
+        } else {
+            matching
+        };
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let count = if case.ends_with("partial") { 7 } else { 32 };
+        writer.write_all(&scalar[..count]).unwrap();
+        writer.shutdown(Shutdown::Write).unwrap();
+        let ending = {
+            let mut half = StdUnixReadHalf::new(&mut reader);
+            let future =
+                ScalarConstruction::restore(descriptor, &transition, reference, &mut half, budget);
+            let mut future = std::pin::pin!(future);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match future.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(ending) => ending,
+                std::task::Poll::Pending => panic!("the std socket restoration must finish"),
+            }
+        };
+        if case.ends_with("invalid-public") || case.ends_with("wrong-ref") {
+            let mut unread = [0; 32];
+            reader.read_exact(&mut unread).unwrap();
+        }
+        assert!(ending.batch.cause.is_none());
+        assert!(!ending.batch.unconfirmed);
+        assert_eq!(ending.batch.accounts.len(), 1);
+        assert_eq!(ending.batch.accounts[0].slot, 0);
+        assert_eq!(
+            ending.batch.accounts[0].completion,
+            Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Confirmed
+            }
+        );
+        let public = ending.public.unwrap();
+        assert_eq!(public.ended_before_completion, Some(true));
+        if case.ends_with("invalid-public") {
+            assert_eq!(public.restore_public, Some(false));
+            assert!(matches!(
+                public.restore_phase,
+                Some(ContextState::RestorePublicRefused)
+            ));
+            assert_eq!(
+                public.restore_cause,
+                Some(crate::values::CustodyCause::InvalidStoredState)
+            );
+            assert!(public.transfer.is_none());
+            assert_eq!(ending.scalar_completion, None);
+        } else {
+            assert_eq!(public.restore_public, Some(true));
+            assert_eq!(
+                ending.scalar_completion,
+                Some(Completion::Erased {
+                    unlock: Release::Confirmed,
+                    unmap: Release::Confirmed
+                })
+            );
+            if case.ends_with("wrong-ref") {
+                assert!(matches!(
+                    public.restore_phase,
+                    Some(ContextState::RestoreFillRefused)
+                ));
+                assert_eq!(
+                    public.rest_failure,
+                    Some(RestFailure::new(
+                        RestPhase::Transfer,
+                        RestCause::ProtocolMismatch
+                    ))
+                );
+                assert!(public.transfer.is_none());
+            } else if case.ends_with("partial") {
+                assert!(matches!(
+                    public.restore_phase,
+                    Some(ContextState::RestoreFillRefused)
+                ));
+                assert_eq!(
+                    public.rest_failure,
+                    Some(RestFailure::new(
+                        RestPhase::Transfer,
+                        RestCause::TransferIncomplete
+                    ))
+                );
+                assert_eq!(public.transfer.unwrap().accepted(), 7);
+                assert_eq!(
+                    public.restore_cause,
+                    Some(crate::values::CustodyCause::InvalidStoredState)
+                );
+                assert!(public.validity.is_none());
+            } else {
+                let transfer = public.transfer.unwrap();
+                assert_eq!(transfer.outcome(), TransferOutcome::Complete);
+                assert_eq!(transfer.accepted(), 32);
+                if case.ends_with("zero") || case.ends_with("-n") {
+                    assert!(matches!(
+                        public.restore_phase,
+                        Some(ContextState::ScalarChecked)
+                    ));
+                    assert_eq!(public.validity, Some(false));
+                    assert_eq!(
+                        public.restore_cause,
+                        Some(crate::values::CustodyCause::InvalidScalar)
+                    );
+                } else {
+                    assert!(matches!(
+                        public.restore_phase,
+                        Some(ContextState::PublicSerialized | ContextState::XOnlySerialized)
+                    ));
+                    assert_eq!(public.validity, Some(true));
+                    assert_eq!(public.created, Some(true));
+                    assert_eq!(
+                        public.correspondence,
+                        Some(!matches!(case, "F-neg" | "X0-mismatch"))
+                    );
+                    if matches!(case, "F-neg" | "X0-mismatch") {
+                        assert_eq!(
+                            public.restore_cause,
+                            Some(crate::values::CustodyCause::PublicMismatch)
+                        );
+                    } else {
+                        assert_eq!(public.restore_cause, None);
+                    }
+                    if case.starts_with('F') {
+                        let expected = if case == "F-neg" {
+                            restoration_hex::<33>(
+                                "0239A36013301597DAEF41FBE593A02CC513D0B55527EC2DF1050E2E8FF49C85C2",
+                            )
+                        } else {
+                            let PublicData::FullPoint33(bytes) = descriptor.public_data() else {
+                                panic!("expected a full descriptor")
+                            };
+                            *bytes
+                        };
+                        assert!(public.compressed.unwrap() == expected);
+                    } else {
+                        let expected = if case == "X0-mismatch" {
+                            restoration_hex::<32>(
+                                "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
+                            )
+                        } else {
+                            let PublicData::XOnly32(bytes) = descriptor.public_data() else {
+                                panic!("expected an x-only descriptor")
+                            };
+                            *bytes
+                        };
+                        assert!(public.xonly.unwrap() == expected);
+                        assert_eq!(public.extracted, Some(true));
+                        assert_eq!(
+                            public.parity,
+                            Some(if matches!(case, "X3" | "X0-neg") {
+                                1
+                            } else {
+                                0
+                            })
+                        );
+                    }
+                }
+            }
+        }
+        println!("custody restoration case completed: {case}");
+    }
+
+    /// Received Full scalars are checked against the selected public descriptor only after accounted restoration.
+    /// (´verif:wdguide:custody-native-restoration´)
+    /// ´test:unit:custody-native-restoration-full´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_restoration_full() {
+        restoration_cases(
+            &[
+                "F",
+                "F-neg",
+                "F-zero",
+                "F-n",
+                "F-invalid-public",
+                "F-partial",
+                "F-wrong-ref",
+                "malformed-tag",
+                "malformed-combination",
+                "malformed-length",
+                "malformed-prefix",
+            ],
+            "custody_native_restoration_full",
+        );
+    }
+
+    /// Received XOnly scalars are checked against the selected x-only descriptor only after accounted restoration.
+    /// (´verif:wdguide:custody-native-restoration´)
+    /// ´test:unit:custody-native-restoration-xonly´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_restoration_xonly() {
+        restoration_cases(
+            &[
+                "X0",
+                "X1",
+                "X2",
+                "X3",
+                "X0-neg",
+                "X0-mismatch",
+                "X0-zero",
+                "X0-n",
+                "X0-invalid-public",
+                "X0-partial",
+                "X0-wrong-ref",
+            ],
+            "custody_native_restoration_xonly",
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn restoration_cases(cases: &[&str], test: &str) {
+        if let Ok(case) = std::env::var("CUSTODY_RESTORATION_CASE") {
+            let budget: usize = std::env::var("CUSTODY_RESTORATION_BUDGET")
+                .unwrap()
+                .parse()
+                .unwrap();
+            OperationsProtection::for_credential().unwrap();
+            std::thread::spawn(move || run_restoration_case(&case, budget))
+                .join()
+                .unwrap();
+            return;
+        }
+        for case in cases {
+            let output = labelled_child(
+                &format!("execution::tests::{test}"),
+                "CUSTODY_RESTORATION_CASE",
+                case,
+                "CUSTODY_RESTORATION_BUDGET",
+                two_page_budget(),
+            );
+            assert!(output.status.success(), "{case}: {output:?}");
+            assert!(has_marker(
+                &output,
+                &format!("custody restoration case completed: {case}")
+            ));
+        }
     }
 }
