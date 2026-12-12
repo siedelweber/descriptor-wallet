@@ -2,6 +2,8 @@
 
 **Preamble (The reason for a custodian)** · `pref:wwallet:vision` This record argues the wallet's purpose from (`goal:wframe:descriptor-custody`): making a continuing key usable through a public description while keeping its secret handling in one examinable custody boundary. It connects the descriptor, signing and custody meanings of (`guide:wwallet:concept`), including the separately admitted agreement design, without choosing mechanisms or granting use. Its closing recalls point to the records that settle choices; this vision makes no Decision and adopts no invariant.
 
+**Preview (From the centre to governing reasons)** · `preview:wwallet:vision-principles` [principles.md](principles.md) derives the wallet's proposed governing principles from this centre and traces the invariants to their grounds (`guide:wwallet:principles`). Its single adoption proposal keeps the argument for the set distinct from the existing authority of each cited record.
+
 ## A continuing key, an accountable use · `sec:wwallet:vision-centre`
 
 **Goal (Use a key through its description)** · `goal:wwallet:vision-centre` The wallet offers continuity of a key under an intelligible public description, and accountable use of that key under the description's admitted program. Other layers can discover what is held, select what they need and ask for the specified computation without becoming custodians of its secret. This is the positive purpose of the two questions in (`expl:wframe:two-questions`), with continuity conditioned on the admitted custody route (`cond:wwallet:durable-role`) and use on the operation's admission (`pre:wwallet:signing`).
