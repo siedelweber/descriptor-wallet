@@ -163,8 +163,8 @@
 
 **Table (Handover differences requiring joint reconciliation)** · `tab:wdguide:memory-handover-differences`
 
-|Difference beyond replacing the source pin|Disposition and evidence owed by both owners|
-|------------------------------------------|--------------------------------------------|
+|Difference beyond replacing the source pin|Disposition and evidence owed jointly|
+|------------------------------------------|-------------------------------------|
 |The wallet process's protection is established at process start by its hosting process, while the confined handover exposes only the two-page operations establishment|Settle the bootstrap placement under (`alg:wdesign:memory-budget`) and (`open:wdguide:signing-bootstrap`); the operations facade stays unchanged and wallet_key verifies through (`spec:wdguide:memory-key-protection`)|
 |The consumer's six inventory rows and cav:crypto:home-* Caveats name the moved sites|Consumer retired them with its old implementation at the uptake recorded in (`fact:wdesign:consumer-uptake`); local rows record the destination's exact block bytes under locally minted Caveats (`cond:wdguide:memory-site-admission`)|
 |Former public budget control is now internal; kernel_limits now covers the operations facade; thirteen doctests constrain that facade|Accept the enumerated preservation mapping, including every assertion, child isolation and compiler refusal; do not recreate tests/public.rs or drop its moved control|
