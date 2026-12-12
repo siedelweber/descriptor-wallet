@@ -195,8 +195,14 @@ impl Protection {
         }
         verify_process().map_err(|cause| WalletFailure::new(cause, None))?;
         let len = match role {
-            WalletRole::Scalar => crate::wallet_key::page_charge(32, self.page),
-            WalletRole::AgreementResult => crate::wallet_key::page_charge(32, self.page),
+            WalletRole::Scalar => crate::wallet_key::page_charge(
+                crate::wallet_key::agreement_role_extent(),
+                self.page,
+            ),
+            WalletRole::AgreementResult => crate::wallet_key::page_charge(
+                crate::wallet_key::agreement_role_extent(),
+                self.page,
+            ),
             WalletRole::Workspace(layout) => layout.charge(self.page),
         }
         .map_err(|cause| WalletFailure::new(cause, None))?;
@@ -610,6 +616,16 @@ pub(crate) enum WalletRole<'a> {
     Scalar,
     AgreementResult,
     Workspace(&'a crate::wallet_key::NativeLayout),
+}
+
+/// Delegate only the checked construction agreement budget to private establishment.
+/// (´dec:wdguide:agreement-construction-protection-admission´)
+pub(crate) fn establish_agreement_construction(
+    layout: &crate::wallet_key::NativeLayout,
+) -> Result<(), Error> {
+    let page = (*PAGE_SIZE.get_or_init(page_size))?;
+    let budget = crate::wallet_key::agreement_construction_budget(layout, page)?;
+    Protection::establish(budget).map(|_| ())
 }
 
 impl WalletFailure {

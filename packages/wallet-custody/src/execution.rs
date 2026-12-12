@@ -1714,8 +1714,6 @@ impl ReservationBatch {
         Ok(report)
     }
 
-    // No caller until the executing extension (´verif:wdguide:agreement-native´).
-    #[expect(dead_code, reason = "joined before its executing test extension")]
     async fn exercise_agreement<F>(
         mut self,
         protection: &KeyProtection,
@@ -1734,6 +1732,7 @@ impl ReservationBatch {
         let mut result_owner = None;
         let mut result_failure = None;
         let mut source = None;
+        let mut visitor = Some(visitor);
         if self.cause.is_none() {
             match AgreementResult::acquire(protection) {
                 Ok(owner) => result_owner = Some(owner),
@@ -1741,6 +1740,7 @@ impl ReservationBatch {
             }
         }
         if let Some(result) = result_owner.as_mut() {
+            let visitor = visitor.take().unwrap();
             let outcome = self
                 .agreement_operation(
                     AgreementRequest {
@@ -1760,6 +1760,11 @@ impl ReservationBatch {
             if let Err(error) = outcome {
                 source = Some(error);
             }
+        }
+        if let Some(visitor) = visitor {
+            let mut guard = DeliveryGuard::new();
+            drop(visitor);
+            guard.end();
         }
         let scalar_completion = scalar.map(AgreementScalar::complete);
         let scalar_failure = scalar_failure.map(|failure: AcquisitionFailure| {
@@ -1814,24 +1819,48 @@ impl ReservationBatch {
                 RestPhase::Transfer,
                 RestCause::ProtocolMismatch,
             ));
+            let mut guard = DeliveryGuard::new();
+            drop(visitor);
+            guard.end();
             return Ok(());
         }
         let Ok(point): Result<&[u8; 33], _> = point.try_into() else {
             report.phase = Some(ContextState::AgreementInputRefused);
+            let mut guard = DeliveryGuard::new();
+            drop(visitor);
+            guard.end();
             return Ok(());
         };
         if !compressed_prefix_valid(point[0]) {
             report.phase = Some(ContextState::AgreementInputRefused);
+            let mut guard = DeliveryGuard::new();
+            drop(visitor);
+            guard.end();
             return Ok(());
+        }
+        if subject.selected_public.is_some() != half.is_some() {
+            std::process::abort();
         }
         let entry = &mut self.workspaces[0];
         entry.context.require_fresh();
-        let (allocation, seed, _, _) = entry.owner.prepare()?.into_parts();
+        let prepared = match entry.owner.prepare() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let mut guard = DeliveryGuard::new();
+                drop(visitor);
+                guard.end();
+                return Err(error);
+            }
+        };
+        let (allocation, seed, _, _) = prepared.into_parts();
         let mut session = ContextSession::new(&mut entry.context);
         session.create(allocation);
         #[cfg(test)]
         if matches!(CONTEXT_FAULT.get(), ContextFault::ForgetAfterLive) {
             std::mem::forget(session);
+            let mut guard = DeliveryGuard::new();
+            drop(visitor);
+            guard.end();
             return Ok(());
         }
         session.randomize(seed);
@@ -1954,15 +1983,22 @@ impl ReservationBatch {
         drop(parsed);
         session.destroy();
         report.ended_before_completion = entry.context.state == ContextState::Ended;
-        operation_result?;
+        let mut guard = DeliveryGuard::new();
+        if let Err(error) = operation_result {
+            drop(visitor);
+            guard.end();
+            return Err(error);
+        }
         if report.computed == Some(true) {
-            let mut guard = DeliveryGuard::new();
             let delivery = result_owner.lend(|loan| {
                 report.digest_matches = Some(visitor(loan));
             });
             guard.end();
             delivery?;
             report.delivered = true;
+        } else {
+            drop(visitor);
+            guard.end();
         }
         Ok(())
     }
@@ -2130,6 +2166,392 @@ mod tests {
     use super::*;
     use std::process::Command;
     use wallet_secret_memory::credential::OperationsProtection;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod agreement_tests {
+        use super::*;
+        use std::{
+            io::Write as _,
+            net::Shutdown,
+            os::unix::{net::UnixStream, process::ExitStatusExt as _},
+        };
+        use wallet_secret_memory::wallet_key::establish_agreement_construction;
+
+        fn vector(case: &str) -> ([u8; 32], [u8; 33], [u8; 33], [u8; 32]) {
+            // Public test values from (´tab:wdguide:agreement-vectors´), pinned by
+            // (´fact:wdguide:agreement-vectors´); F's public value is also in
+            // (´tab:wdguide:custody-native-restoration-vectors´).
+            let generator = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+            let twice = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+            let full = "0339a36013301597daef41fbe593a02cc513d0b55527ec2df1050e2e8ff49c85c2";
+            let one = "0000000000000000000000000000000000000000000000000000000000000001";
+            let two = "0000000000000000000000000000000000000000000000000000000000000002";
+            let f = "e8f32e723decf4051aefac8e2c93c9c5b214313817cdb01a1494b917c8436b35";
+            let (scalar, point, selected, digest) = match case {
+                "A0" | "A0-repeat" | "wrong-digest" | "visitor-panic" | "forget-live" => (
+                    one,
+                    generator,
+                    generator,
+                    "0f715baf5d4c2ed329785cef29e562f73488c8a2bb9dbc5700b361d54b9b0554",
+                ),
+                "A1" => (
+                    two,
+                    generator,
+                    twice,
+                    "b1c9938f01121e159887ac2c8d393a22e4476ff8212de13fe1939de2a236f0a7",
+                ),
+                "A2" => (
+                    one,
+                    "0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                    generator,
+                    "fbd27dbb9e7f471bf3de3704a35e884e37d35c676dc2cc8c3cc574c3962376d2",
+                ),
+                "A3" => (
+                    two,
+                    twice,
+                    twice,
+                    "941bb77adb6551c4ae57ec1aace5f1e883d3e02a1b2c78f6909a8c0430c6fb12",
+                ),
+                "A4" => (
+                    f,
+                    generator,
+                    full,
+                    "b766246eacc76f47810bbbdcfcdc0b4e54c5983de526c2b660c65a588468e0ab",
+                ),
+                "A5" => (
+                    f,
+                    twice,
+                    full,
+                    "d8244aeec4adbc60ec1a4508ab1bbc0fd0538b53e17e0778b026ddf67da82ee0",
+                ),
+                _ => (
+                    one,
+                    generator,
+                    generator,
+                    "0f715baf5d4c2ed329785cef29e562f73488c8a2bb9dbc5700b361d54b9b0554",
+                ),
+            };
+            (
+                restoration_hex::<32>(scalar),
+                restoration_hex::<33>(point),
+                restoration_hex::<33>(selected),
+                restoration_hex::<32>(digest),
+            )
+        }
+
+        fn run_case(case: &str, budget: usize) {
+            let protection = KeyProtection::verify(budget).unwrap();
+            let held_count = match case {
+                "scalar-acquisition-refused" => 1,
+                "result-acquisition-refused" => 2,
+                _ => 0,
+            };
+            let held: Vec<_> = (0..held_count)
+                .map(|_| {
+                    AgreementResult::acquire(&protection).unwrap_or_else(|_| panic!("hold refused"))
+                })
+                .collect();
+            let (mut scalar, point, mut selected, mut expected) = vector(case);
+            let mut point = point.to_vec();
+            match case {
+                "length-0" => point.clear(),
+                "length-32" => point.truncate(32),
+                "length-34" => point.push(0),
+                "length-65" => point.resize(65, 0),
+                "prefix-00" => point[0] = 0,
+                "prefix-04" => point[0] = 4,
+                "infinity" => point = vec![0],
+                "field-p" => point.copy_from_slice(&restoration_hex::<33>(
+                    "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f",
+                )),
+                "x-zero" => point[1..].fill(0),
+                "invalid-selected" => {
+                    selected = restoration_hex::<33>(
+                        "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f",
+                    )
+                }
+                "zero" => scalar.fill(0),
+                "order-n" => {
+                    scalar = restoration_hex::<32>(
+                        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+                    )
+                }
+                "mismatch" => {
+                    scalar = restoration_hex::<32>(
+                        "0000000000000000000000000000000000000000000000000000000000000002",
+                    )
+                }
+                "wrong-digest" => expected[0] ^= 1,
+                _ => {}
+            }
+            let subject = AgreementSubject {
+                selected_public: (case != "fresh").then_some(selected),
+                point: point.clone(),
+                operation: 9,
+            };
+            let operation = if case == "wrong-association" { 10 } else { 9 };
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            let count = if case == "partial" { 7 } else { 32 };
+            writer.write_all(&scalar[..count]).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+            if case == "forget-live" {
+                select_context_fault(ContextFault::ForgetAfterLive);
+            }
+            println!("agreement entered: {case}");
+            let ending = {
+                let mut half = StdUnixReadHalf::new(&mut reader);
+                let future = ReservationBatch::acquire(0, 1, budget).exercise_agreement(
+                    &protection,
+                    &subject,
+                    operation,
+                    &point,
+                    (case != "fresh").then_some(&mut half),
+                    |loan| {
+                        if case == "visitor-panic" {
+                            panic!("agreement visitor panic");
+                        }
+                        case == "fresh" || loan.bytes() == &expected
+                    },
+                );
+                let mut future = std::pin::pin!(future);
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                match future.as_mut().poll(&mut context) {
+                    std::task::Poll::Ready(ending) => ending,
+                    std::task::Poll::Pending => panic!("agreement reception must finish"),
+                }
+            };
+            let confirmed = Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Confirmed,
+            };
+            assert!(ending.batch.cause.is_none());
+            assert!(!ending.batch.unconfirmed);
+            assert_eq!(ending.batch.accounts.len(), 1);
+            assert_eq!(ending.batch.accounts[0].completion, confirmed);
+            assert!(ending.source.is_none());
+            for owner in held {
+                assert_eq!(owner.complete(), confirmed);
+            }
+            let report = ending.report;
+            if case == "result-acquisition-refused" {
+                assert!(report.phase.is_none());
+                assert_eq!(ending.result_completion, None);
+                assert_eq!(
+                    ending.result_failure,
+                    Some((Error::Budget, Completion::NoResources))
+                );
+                assert_eq!(ending.scalar_completion, None);
+                assert!(ending.scalar_failure.is_none());
+                assert!(!report.input_accepted);
+                assert!(!report.delivered);
+            } else if case == "scalar-acquisition-refused" {
+                assert_eq!(ending.result_completion, Some(confirmed));
+                assert!(ending.result_failure.is_none());
+                assert_eq!(ending.scalar_completion, None);
+                assert_eq!(
+                    ending.scalar_failure,
+                    Some((Error::Budget, Completion::NoResources))
+                );
+                assert!(report.phase == Some(ContextState::RestorePublicValidated));
+                assert!(report.ended_before_completion);
+                assert!(!report.delivered);
+            } else if case == "wrong-association" {
+                assert_eq!(ending.result_completion, Some(confirmed));
+                assert!(ending.result_failure.is_none());
+                assert!(ending.scalar_failure.is_none());
+                assert!(!report.input_accepted);
+                assert!(report.phase == Some(ContextState::AgreementInputRefused));
+                assert_eq!(
+                    report.rest_failure,
+                    Some(RestFailure::new(
+                        RestPhase::Transfer,
+                        RestCause::ProtocolMismatch
+                    ))
+                );
+                assert_eq!(report.cause, None);
+                assert!(!report.ended_before_completion);
+                assert!(report.computed.is_none());
+                assert!(!report.delivered);
+                assert_eq!(ending.scalar_completion, None);
+            } else if matches!(case, "field-p" | "x-zero") {
+                assert_eq!(ending.result_completion, Some(confirmed));
+                assert!(ending.result_failure.is_none());
+                assert!(ending.scalar_failure.is_none());
+                assert!(!report.input_accepted);
+                assert!(report.phase == Some(ContextState::AgreementInputRefused));
+                assert!(report.rest_failure.is_none());
+                assert!(report.ended_before_completion);
+                assert!(report.computed.is_none());
+                assert!(!report.delivered);
+                assert_eq!(ending.scalar_completion, None);
+            } else if matches!(
+                case,
+                "length-0"
+                    | "length-32"
+                    | "length-34"
+                    | "length-65"
+                    | "prefix-00"
+                    | "prefix-04"
+                    | "infinity"
+            ) {
+                assert_eq!(ending.result_completion, Some(confirmed));
+                assert!(ending.result_failure.is_none());
+                assert!(ending.scalar_failure.is_none());
+                assert!(!report.input_accepted);
+                assert!(report.phase == Some(ContextState::AgreementInputRefused));
+                assert!(!report.ended_before_completion);
+                assert!(report.rest_failure.is_none());
+                assert!(report.computed.is_none());
+                assert!(!report.delivered);
+                assert_eq!(ending.scalar_completion, None);
+            } else if case == "invalid-selected" {
+                assert_eq!(ending.result_completion, Some(confirmed));
+                assert!(ending.result_failure.is_none());
+                assert!(ending.scalar_failure.is_none());
+                assert!(report.input_accepted);
+                assert_eq!(report.selected_accepted, Some(false));
+                assert!(report.phase == Some(ContextState::RestorePublicRefused));
+                assert_eq!(
+                    report.cause,
+                    Some(crate::values::CustodyCause::InvalidStoredState)
+                );
+                assert!(report.ended_before_completion);
+                assert!(report.computed.is_none());
+                assert_eq!(ending.scalar_completion, None);
+            } else {
+                assert_eq!(ending.result_completion, Some(confirmed));
+                assert!(ending.result_failure.is_none());
+                assert!(ending.scalar_failure.is_none());
+                assert!(report.input_accepted);
+                assert_eq!(ending.scalar_completion, Some(confirmed));
+                if case == "partial" {
+                    assert_eq!(report.transfer.unwrap().accepted(), 7);
+                    assert_eq!(
+                        report.cause,
+                        Some(crate::values::CustodyCause::InvalidStoredState)
+                    );
+                    assert_eq!(
+                        report.rest_failure,
+                        Some(RestFailure::new(
+                            RestPhase::Transfer,
+                            RestCause::TransferIncomplete
+                        ))
+                    );
+                    assert_eq!(report.computed, None);
+                } else if matches!(case, "zero" | "order-n") {
+                    assert_eq!(report.scalar_valid, Some(false));
+                    assert_eq!(
+                        report.cause,
+                        Some(crate::values::CustodyCause::InvalidScalar)
+                    );
+                    assert_eq!(report.computed, None);
+                } else if case == "mismatch" {
+                    assert_eq!(report.correspondence, Some(false));
+                    assert_eq!(
+                        report.cause,
+                        Some(crate::values::CustodyCause::PublicMismatch)
+                    );
+                    assert_eq!(report.computed, None);
+                } else {
+                    assert_eq!(report.scalar_valid, Some(true));
+                    assert_eq!(report.correspondence, Some(true));
+                    assert_eq!(report.computed, Some(true));
+                    assert!(report.ended_before_completion);
+                    assert!(report.delivered);
+                    assert_eq!(report.digest_matches, Some(case != "wrong-digest"));
+                    assert_eq!(report.cause, None);
+                    if case == "fresh" {
+                        assert!(report.derived_public.is_some());
+                    }
+                }
+            }
+            println!("agreement case finished: {case}");
+        }
+
+        /// Protected A0–A5 answers and refusal controls use one isolated construction attempt each.
+        /// (´verif:wdguide:agreement-construction´)
+        /// ´test:unit:custody-native-agreement´
+        #[test]
+        fn custody_native_agreement() {
+            if let Ok(case) = std::env::var("CUSTODY_AGREEMENT_CASE") {
+                let budget = std::env::var("CUSTODY_AGREEMENT_BUDGET")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let layout = native_layout().unwrap();
+                establish_agreement_construction(&layout).unwrap();
+                assert_eq!(KeyProtection::verify(budget - 1).err(), Some(Error::Budget));
+                std::thread::spawn(move || run_case(&case, budget))
+                    .join()
+                    .unwrap();
+                return;
+            }
+            let page = two_page_budget() / 2;
+            let budget = page.checked_mul(3).unwrap();
+            for case in [
+                "A0",
+                "A0-repeat",
+                "A1",
+                "A2",
+                "A3",
+                "A4",
+                "A5",
+                "fresh",
+                "wrong-digest",
+                "length-0",
+                "length-32",
+                "length-34",
+                "length-65",
+                "prefix-00",
+                "prefix-04",
+                "infinity",
+                "field-p",
+                "x-zero",
+                "invalid-selected",
+                "partial",
+                "zero",
+                "order-n",
+                "mismatch",
+                "wrong-association",
+                "scalar-acquisition-refused",
+                "result-acquisition-refused",
+                "visitor-panic",
+                "forget-live",
+            ] {
+                let output = labelled_child(
+                    "execution::tests::agreement_tests::custody_native_agreement",
+                    "CUSTODY_AGREEMENT_CASE",
+                    case,
+                    "CUSTODY_AGREEMENT_BUDGET",
+                    budget,
+                );
+                if matches!(case, "visitor-panic" | "forget-live") {
+                    assert_eq!(output.status.signal(), Some(6));
+                    assert!(has_marker(&output, &format!("agreement entered: {case}")));
+                    assert!(!has_marker(
+                        &output,
+                        &format!("agreement case finished: {case}")
+                    ));
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(!stderr.contains("panic in a function that cannot unwind"));
+                    assert!(!stderr.contains("failed to initiate panic"));
+                    if case == "visitor-panic" {
+                        assert!(stderr.contains("agreement visitor panic"));
+                    } else {
+                        assert!(!stderr.contains("agreement visitor panic"));
+                    }
+                    println!("agreement child aborted as required: {case}");
+                } else {
+                    assert!(output.status.success(), "{case}: {output:?}");
+                    assert!(has_marker(
+                        &output,
+                        &format!("agreement case finished: {case}")
+                    ));
+                    println!("agreement child confirmed: {case}");
+                }
+            }
+        }
+    }
 
     /// Accept the actual fixed-flag query through the private checked layout.
     /// (´verif:wdguide:custody-native-query´)

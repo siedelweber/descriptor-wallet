@@ -76,7 +76,7 @@
 //!     AgreementResultLoan { bytes, non_thread_safe: std::marker::PhantomData }
 //! }
 //! ```
-//! ```compile_fail
+//! ```compile_fail,E0521
 //! use wallet_secret_memory::wallet_key::AgreementResult;
 //! fn escape(owner: &mut AgreementResult) -> &[u8; 32] {
 //!     let mut escaped = None;
@@ -87,6 +87,20 @@
 //! ```compile_fail,E0382
 //! use wallet_secret_memory::wallet_key::AgreementScalar;
 //! fn copy(value: AgreementScalar) { let second = value; drop(value); drop(second); }
+//! ```
+//! ```compile_fail,E0599
+//! use wallet_secret_memory::wallet_key::AgreementScalar;
+//! fn clone(value: &AgreementScalar) { let _ = (*value).clone(); }
+//! ```
+//! ```compile_fail,E0599
+//! use wallet_secret_memory::wallet_key::AgreementResult;
+//! fn clone(value: &AgreementResult) { let _ = (*value).clone(); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::AgreementResultLoan;
+//! fn transfer(loan: AgreementResultLoan<'_>) {
+//!     std::thread::scope(|scope| { scope.spawn(move || drop(loan)); });
+//! }
 //! ```
 //! ```compile_fail,E0277
 //! use wallet_secret_memory::wallet_key::AgreementScalar;
@@ -99,6 +113,10 @@
 //! ```compile_fail,E0599
 //! use wallet_secret_memory::wallet_key::AgreementScalar;
 //! fn pointer(value: &AgreementScalar) { let _ = value.as_ptr(); }
+//! ```
+//! ```compile_fail,E0061
+//! use wallet_secret_memory::wallet_key::{establish_agreement_construction, NativeLayout};
+//! fn budget(layout: &NativeLayout) { let _ = establish_agreement_construction(layout, 12_288); }
 //! ```
 //!
 //! ```compile_fail,E0599
@@ -560,6 +578,48 @@ impl NativeLayout {
     pub(crate) fn charge(&self, page: usize) -> Result<usize, Error> {
         self.accounting.page_charge(page)
     }
+}
+
+fn agreement_budget_from_charges(charges: [usize; 3], page: usize) -> Result<usize, Error> {
+    if page == 0 || charges.into_iter().any(|charge| charge != page) {
+        return Err(Error::Size);
+    }
+    let sum = charges
+        .into_iter()
+        .try_fold(0usize, |total, charge| total.checked_add(charge))
+        .ok_or(Error::Size)?;
+    let expected = page.checked_mul(3).ok_or(Error::Size)?;
+    if sum != expected {
+        return Err(Error::Size);
+    }
+    Ok(sum)
+}
+
+pub(crate) fn agreement_role_extent() -> usize {
+    std::mem::size_of::<[u8; 32]>()
+}
+
+pub(crate) fn agreement_construction_budget(
+    layout: &NativeLayout,
+    page: usize,
+) -> Result<usize, Error> {
+    agreement_budget_from_charges(
+        [
+            layout.charge(page)?,
+            page_charge(agreement_role_extent(), page)?,
+            page_charge(agreement_role_extent(), page)?,
+        ],
+        page,
+    )
+}
+
+/// Establish only the three protected homes of one agreement construction child.
+/// (´dec:wdguide:agreement-construction-protection-admission´)
+/// # Errors
+/// Returns Size for a changed page relation or arithmetic defect; preserves an
+/// establishment refusal's Error without substitution.
+pub fn establish_agreement_construction(layout: &NativeLayout) -> Result<(), Error> {
+    crate::home::establish_agreement_construction(layout)
 }
 
 /// One private protected workspace for the fixed native roles.
@@ -1410,7 +1470,7 @@ impl AgreementResult {
         })
     }
 
-    /// Visit the complete result exactly once after native success and ending.
+    /// Visit the complete result once; custody lends it only after native result 1 and context ending.
     /// # Errors
     /// Refuses a missing output, a second visitor or an invalid mapping owner.
     pub fn lend(
@@ -1972,6 +2032,34 @@ mod tests {
             Accounting::for_realization::<Synthetic>(usize::MAX),
             Err(Error::Size)
         ));
+
+        // (´verif:wdguide:memory-key-surface´) The three private roles each
+        // cost exactly one page before the construction-only establishment.
+        let layout = NativeLayout::from_preallocated_size(216).unwrap();
+        let three_pages = page.checked_mul(3).unwrap();
+        assert_eq!(
+            agreement_construction_budget(&layout, page),
+            Ok(three_pages)
+        );
+        assert_eq!(agreement_budget_from_charges([64; 3], 64), Ok(192));
+        assert_eq!(agreement_budget_from_charges([0; 3], 0), Err(Error::Size));
+        assert_eq!(
+            agreement_budget_from_charges([64, 128, 64], 64),
+            Err(Error::Size)
+        );
+        assert_eq!(
+            agreement_budget_from_charges([64, 64, 128], 64),
+            Err(Error::Size)
+        );
+        assert_eq!(
+            agreement_budget_from_charges([128, 64, 64], 64),
+            Err(Error::Size)
+        );
+        assert_eq!(
+            agreement_budget_from_charges([usize::MAX; 3], usize::MAX),
+            Err(Error::Size)
+        );
+        assert_eq!(agreement_construction_budget(&layout, 64), Err(Error::Size));
     }
 
     /// Mapping and entropy controls retain the workspace for accounted ending.
@@ -1983,6 +2071,12 @@ mod tests {
             "normal",
             "aggregate",
             "agreement",
+            "agreement-establish-conflict",
+            "agreement-budget",
+            "agreement-ownership",
+            "agreement-unlock",
+            "agreement-unmap",
+            "agreement-both",
             "budget",
             "advice",
             "partial-seed",
@@ -2037,6 +2131,15 @@ mod tests {
         let layout = NativeLayout::from_preallocated_size(216).unwrap();
         let before = wallet_reserved_test();
         let charge = layout.accounting.page_charge(runtime_page()).unwrap();
+        if case == "agreement-establish-conflict" {
+            assert_eq!(
+                establish_agreement_construction(&layout),
+                Err(Error::Budget)
+            );
+            assert!(KeyProtection::verify(65_536).is_ok());
+            assert_eq!(wallet_reserved_test(), before);
+            return;
+        }
         if case == "budget" {
             let mut owners = Vec::new();
             for _ in 0..16 {
@@ -2137,6 +2240,51 @@ mod tests {
                 );
             }
             assert_eq!(wallet_reserved_test(), before);
+            return;
+        }
+        if case == "agreement-budget" {
+            let owners: Vec<_> = (0..16).map(|_| full(&protection)).collect();
+            let failure = AgreementResult::acquire(&protection).err().unwrap();
+            assert_eq!(failure.cause(), Error::Budget);
+            assert_eq!(failure.complete(), Completion::NoResources);
+            for owner in owners {
+                assert_eq!(owner.complete().unmap(), Release::Confirmed);
+            }
+            assert_eq!(wallet_reserved_test(), before);
+            return;
+        }
+        if let Some(fault) = case.strip_prefix("agreement-") {
+            let mut result = AgreementResult::acquire(&protection)
+                .unwrap_or_else(|failure| panic!("result: {:?}", failure.cause()));
+            let result_charge = page_charge(32, runtime_page()).unwrap();
+            assert_eq!(wallet_reserved_test(), before + result_charge);
+            wallet_fault_test(fault);
+            if fault == "ownership" {
+                assert!(matches!(result.output(), Err(Error::Process)));
+            }
+            let completion = result.complete();
+            let expected = match fault {
+                "ownership" => Completion::OwnershipRefused,
+                "unlock" => Completion::Erased {
+                    unlock: Release::Unconfirmed,
+                    unmap: Release::Confirmed,
+                },
+                "unmap" => Completion::Erased {
+                    unlock: Release::Confirmed,
+                    unmap: Release::Unconfirmed,
+                },
+                "both" => Completion::Erased {
+                    unlock: Release::Unconfirmed,
+                    unmap: Release::Unconfirmed,
+                },
+                _ => panic!("unknown agreement fault: {fault}"),
+            };
+            assert_eq!(completion, expected);
+            if matches!(fault, "ownership" | "unmap" | "both") {
+                assert_eq!(wallet_reserved_test(), before + result_charge);
+            } else {
+                assert_eq!(wallet_reserved_test(), before);
+            }
             return;
         }
         let mut workspace = WalletWorkspace::acquire(&protection, &layout)
