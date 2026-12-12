@@ -359,8 +359,6 @@ struct RestorationInput<'a> {
 }
 
 impl<'a> KnownAnswerInput<'a> {
-    // No caller until the executing test extension (´verif:wdguide:custody-native-known-answer-evidence´).
-    #[expect(dead_code, reason = "joined before its executing test extension")]
     fn new(message: &'a [u8; 32], auxiliary: &'a [u8; 32]) -> Self {
         Self { message, auxiliary }
     }
@@ -394,22 +392,8 @@ fn fixed_nonce_present(nonce: NonceFn) -> bool {
     nonce.is_some()
 }
 
-fn ecdsa_sign_entry(state: ContextState) -> bool {
-    matches!(
-        state,
-        ContextState::PublicSerialized | ContextState::RestoreFullMatched
-    )
-}
-
 fn ecdsa_serialize_entry(state: ContextState) -> bool {
     state == ContextState::EcdsaSigned
-}
-
-fn bip340_sign_entry(state: ContextState) -> bool {
-    matches!(
-        state,
-        ContextState::XOnlySerialized | ContextState::RestoreXOnlyMatched
-    )
 }
 
 fn classify_bip340_sign(result: c_int) -> Option<bool> {
@@ -2332,21 +2316,9 @@ mod tests {
         assert!(serialized_ecdsa_complete(1));
         assert!(!serialized_ecdsa_complete(0));
         assert!(!serialized_ecdsa_complete(2));
-        assert!(ecdsa_sign_entry(ContextState::PublicSerialized));
-        assert!(ecdsa_sign_entry(ContextState::RestoreFullMatched));
-        assert!(!ecdsa_sign_entry(ContextState::RestoreXOnlyMatched));
-        assert!(!ecdsa_sign_entry(ContextState::EcdsaRefused));
-        assert!(!ecdsa_sign_entry(ContextState::EcdsaSigned));
-        assert!(!ecdsa_sign_entry(ContextState::EcdsaSerialized));
         assert!(ecdsa_serialize_entry(ContextState::EcdsaSigned));
         assert!(!ecdsa_serialize_entry(ContextState::EcdsaRefused));
         assert!(!ecdsa_serialize_entry(ContextState::EcdsaSerialized));
-        assert!(bip340_sign_entry(ContextState::XOnlySerialized));
-        assert!(bip340_sign_entry(ContextState::RestoreXOnlyMatched));
-        assert!(!bip340_sign_entry(ContextState::RestoreFullMatched));
-        assert!(!bip340_sign_entry(ContextState::KeypairRefused));
-        assert!(!bip340_sign_entry(ContextState::Bip340Refused));
-        assert!(!bip340_sign_entry(ContextState::Bip340Signed));
         assert_eq!(classify_bip340_sign(0), Some(false));
         assert_eq!(classify_bip340_sign(1), Some(true));
         assert_eq!(classify_bip340_sign(2), None);
@@ -2557,38 +2529,83 @@ mod tests {
     /// ´test:unit:custody-native-known-answer-entry´
     #[test]
     fn custody_native_known_answer_entry() {
-        for (state, fresh_ecdsa, supplied_ecdsa, fresh_bip340, supplied_bip340) in [
-            (ContextState::PublicSerialized, true, false, false, false),
-            (ContextState::RestoreFullMatched, false, true, false, false),
-            (ContextState::XOnlySerialized, false, false, true, false),
-            (ContextState::RestoreXOnlyMatched, false, false, false, true),
-            (
-                ContextState::RestoreCorrespondenceRefused,
-                false,
-                false,
-                false,
-                false,
-            ),
-            (ContextState::EcdsaRefused, false, false, false, false),
-            (ContextState::Bip340Refused, false, false, false, false),
-            (ContextState::Fresh, false, false, false, false),
-            (ContextState::Ended, false, false, false, false),
+        macro_rules! all_context_states {
+            ($($state:path),+ $(,)?) => {{
+                fn require_exhaustive(state: ContextState) {
+                    match state {
+                        $($state)|+ => (),
+                    }
+                }
+                let states = [$($state),+];
+                for state in states {
+                    require_exhaustive(state);
+                }
+                states
+            }};
+        }
+        for state in all_context_states![
+            ContextState::Fresh,
+            ContextState::Creating,
+            ContextState::Live,
+            ContextState::Randomizing,
+            ContextState::Randomized,
+            ContextState::RestoreFullSelected,
+            ContextState::RestoreXOnlySelected,
+            ContextState::RestorePublicRefused,
+            ContextState::RestorePublicValidated,
+            ContextState::RestoreFillRefused,
+            ContextState::RestoreFilled,
+            ContextState::RestoreFullMatched,
+            ContextState::RestoreXOnlyMatched,
+            ContextState::RestoreCorrespondenceRefused,
+            ContextState::ScalarChecking,
+            ContextState::ScalarChecked,
+            ContextState::PublicCreating,
+            ContextState::PublicCreated,
+            ContextState::PublicRefused,
+            ContextState::PublicSerializing,
+            ContextState::PublicSerialized,
+            ContextState::EcdsaSigning,
+            ContextState::EcdsaSigned,
+            ContextState::EcdsaRefused,
+            ContextState::EcdsaSerializing,
+            ContextState::EcdsaSerialized,
+            ContextState::FullParsing,
+            ContextState::FullControlRefused,
+            ContextState::FullParseRefused,
+            ContextState::FullParsed,
+            ContextState::KeypairCreating,
+            ContextState::KeypairCreated,
+            ContextState::KeypairRefused,
+            ContextState::XOnlyExtracting,
+            ContextState::XOnlyExtracted,
+            ContextState::XOnlySerializing,
+            ContextState::XOnlySerialized,
+            ContextState::Bip340Signing,
+            ContextState::Bip340Signed,
+            ContextState::Bip340Refused,
+            ContextState::XOnlyParsing,
+            ContextState::XOnlyControlRefused,
+            ContextState::XOnlyParseRefused,
+            ContextState::XOnlyParsed,
+            ContextState::Destroying,
+            ContextState::Ended,
         ] {
             assert_eq!(
                 ecdsa_aux_entry(state, ConstructionAuxKind::Fresh),
-                fresh_ecdsa
+                state == ContextState::PublicSerialized
             );
             assert_eq!(
                 ecdsa_aux_entry(state, ConstructionAuxKind::Supplied),
-                supplied_ecdsa
+                state == ContextState::RestoreFullMatched
             );
             assert_eq!(
                 bip340_aux_entry(state, ConstructionAuxKind::Fresh),
-                fresh_bip340
+                state == ContextState::XOnlySerialized
             );
             assert_eq!(
                 bip340_aux_entry(state, ConstructionAuxKind::Supplied),
-                supplied_bip340
+                state == ContextState::RestoreXOnlyMatched
             );
         }
     }
@@ -2771,6 +2788,68 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn assert_restoration_refusal(
+        public: &PublicConstruction,
+        case: &str,
+        mismatch_state: ContextState,
+    ) {
+        if case.ends_with("invalid-public") {
+            assert_eq!(
+                public.restore_cause,
+                Some(crate::values::CustodyCause::InvalidStoredState)
+            );
+            assert!(public.rest_failure.is_none());
+            assert!(public.transfer.is_none());
+            assert!(public.validity.is_none());
+        } else if case.ends_with("wrong-ref") {
+            assert_eq!(
+                public.rest_failure,
+                Some(RestFailure::new(
+                    RestPhase::Transfer,
+                    RestCause::ProtocolMismatch
+                ))
+            );
+            assert!(public.transfer.is_none());
+            assert!(public.validity.is_none());
+        } else if case.ends_with("partial") {
+            assert_eq!(
+                public.rest_failure,
+                Some(RestFailure::new(
+                    RestPhase::Transfer,
+                    RestCause::TransferIncomplete
+                ))
+            );
+            assert_eq!(public.transfer.as_ref().unwrap().accepted(), 7);
+            assert_eq!(
+                public.restore_cause,
+                Some(crate::values::CustodyCause::InvalidStoredState)
+            );
+            assert!(public.validity.is_none());
+        } else {
+            let transfer = public.transfer.as_ref().unwrap();
+            assert_eq!(transfer.outcome(), TransferOutcome::Complete);
+            assert_eq!(transfer.accepted(), 32);
+            if case.ends_with("zero") || case.ends_with("-n") {
+                assert_eq!(public.validity, Some(false));
+                assert_eq!(
+                    public.restore_cause,
+                    Some(crate::values::CustodyCause::InvalidScalar)
+                );
+            } else if case.ends_with("mismatch") || case == "F-neg" {
+                assert_eq!(public.validity, Some(true));
+                assert!(public.restore_phase == Some(mismatch_state));
+                assert_eq!(
+                    public.restore_cause,
+                    Some(crate::values::CustodyCause::PublicMismatch)
+                );
+            } else {
+                assert_eq!(public.validity, Some(true));
+                assert_eq!(public.restore_cause, None);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn run_restoration_case(case: &str, budget: usize) {
         use std::{
             io::{Read as _, Write as _},
@@ -2852,6 +2931,15 @@ mod tests {
         );
         let public = ending.public.unwrap();
         assert_eq!(public.ended_before_completion, Some(true));
+        assert_restoration_refusal(
+            &public,
+            case,
+            if case.starts_with('F') {
+                ContextState::PublicSerialized
+            } else {
+                ContextState::XOnlySerialized
+            },
+        );
         if case.ends_with("invalid-public") {
             assert_eq!(public.restore_public, Some(false));
             assert!(matches!(
@@ -3052,5 +3140,270 @@ mod tests {
                 &format!("custody restoration case completed: {case}")
             ));
         }
+    }
+
+    // BIP-340 rows 0-3: bitcoin/bips c1adae92e056679a24d0849d46a9909e5f3cbf93,
+    // test-vectors.csv SHA-256 34c9d1d9c3a88d524bc80778540dc43f8306ec249a7485293063c376db851c2d.
+    // E0/E1 use BIP-32 vector 1 master from that commit, bip-0032.mediawiki
+    // SHA-256 e5e00a8289db2f681052cf24a745320afc225e66b25d1e489a7c884d2fc7f11f,
+    // with independent RFC6979 calculations (´fact:wdguide:custody-native-known-answer-vectors´).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn known_answer_vector(case: &str) -> (&'static str, [u8; 32], [u8; 32], [u8; 64]) {
+        let base = case.split('-').next().unwrap();
+        let (restore_case, message, auxiliary, signature) = match base {
+            "E0" => (
+                "F",
+                [0x42; 32],
+                [0; 32],
+                "ADA01BBE28797FB67ECF32725CDF85789621134D57C79FD9C0D7159541A0566170BA7C7ACA3365BBDD60473A767638D3D8C7B42DF80CEF2985CC61C3648659AA",
+            ),
+            "E1" => (
+                "F",
+                [0x42; 32],
+                [1; 32],
+                "BEE54BB77FA527DEAD9754AD805D5FB4BB708044510C1B49FA579F06E6DAB4516C906726A24ABAE149A8FACC29B50FE7B23F1B276E2791AE2FD72F4D6E30C02C",
+            ),
+            "X0" => (
+                "X0",
+                [0; 32],
+                [0; 32],
+                "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0",
+            ),
+            "X1" => (
+                "X1",
+                restoration_hex("243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89"),
+                restoration_hex("0000000000000000000000000000000000000000000000000000000000000001"),
+                "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE33418906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A",
+            ),
+            "X2" => (
+                "X2",
+                restoration_hex("7E2D58D8B3BCDF1ABADEC7829054F90DDA9805AAB56C77333024B9D0A508B75C"),
+                restoration_hex("C87AA53824B4D7AE2EB035A2B5BBBCCC080E76CDC6D1692C4B0B62D798E6D906"),
+                "5831AAEED7B44BB74E5EAB94BA9D4294C49BCF2A60728D8B4C200F50DD313C1BAB745879A5AD954A72C45A91C3A51D3C7ADEA98D82F8481E0E1E03674A6F3FB7",
+            ),
+            "X3" => (
+                "X3",
+                [0xff; 32],
+                [0xff; 32],
+                "7EB0509757E246F19449885651611CB965ECC1A187DD51B64FDA1EDC9637D5EC97582B9CB13DB3933705B32BA982AF5AF25FD78881EBB32771FC5922EFC66EA3",
+            ),
+            _ => panic!("unknown known-answer case"),
+        };
+        let selected = match (restore_case, case.split_once('-').map(|(_, suffix)| suffix)) {
+            ("F", Some("invalid-public")) => "F-invalid-public",
+            ("F", Some("partial")) => "F-partial",
+            ("F", Some("wrong-ref")) => "F-wrong-ref",
+            ("F", Some("zero")) => "F-zero",
+            ("F", Some("mismatch")) => "F-neg",
+            ("X0", Some("invalid-public")) => "X0-invalid-public",
+            ("X0", Some("partial")) => "X0-partial",
+            ("X0", Some("wrong-ref")) => "X0-wrong-ref",
+            ("X0", Some("zero")) => "X0-zero",
+            ("X0", Some("mismatch")) => "X0-mismatch",
+            (_, None) => restore_case,
+            _ => panic!("unknown known-answer control"),
+        };
+        (selected, message, auxiliary, restoration_hex(signature))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn run_known_answer_case(case: &str, budget: usize) {
+        use std::{
+            io::{Read as _, Write as _},
+            net::Shutdown,
+            os::unix::net::UnixStream,
+        };
+
+        let (selected, message, auxiliary, expected) = known_answer_vector(case);
+        let (descriptor, scalar) = restoration_vector(selected);
+        let (transition, matching, non_matching) =
+            crate::transitions::tests::restoration_load_associations(descriptor);
+        let reference = if case.ends_with("wrong-ref") {
+            non_matching
+        } else {
+            matching
+        };
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let count = if case.ends_with("partial") { 7 } else { 32 };
+        writer.write_all(&scalar[..count]).unwrap();
+        writer.shutdown(Shutdown::Write).unwrap();
+        let ending = {
+            let mut half = StdUnixReadHalf::new(&mut reader);
+            let future = ScalarConstruction::restore(
+                descriptor,
+                &transition,
+                reference,
+                &mut half,
+                budget,
+                Some(KnownAnswerInput::new(&message, &auxiliary)),
+            );
+            let mut future = std::pin::pin!(future);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match future.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(ending) => ending,
+                std::task::Poll::Pending => panic!("the std socket restoration must finish"),
+            }
+        };
+        if case.ends_with("invalid-public") || case.ends_with("wrong-ref") {
+            let mut unread = [0; 32];
+            reader.read_exact(&mut unread).unwrap();
+        }
+        assert!(ending.batch.cause.is_none());
+        assert!(!ending.batch.unconfirmed);
+        assert_eq!(ending.batch.accounts.len(), 1);
+        assert_eq!(ending.batch.accounts[0].slot, 0);
+        assert_eq!(
+            ending.batch.accounts[0].completion,
+            Completion::Erased {
+                unlock: Release::Confirmed,
+                unmap: Release::Confirmed
+            }
+        );
+        let public = ending.public.unwrap();
+        assert_eq!(public.ended_before_completion, Some(true));
+        assert_restoration_refusal(&public, case, ContextState::RestoreCorrespondenceRefused);
+        if case.ends_with("invalid-public") {
+            assert_eq!(public.restore_public, Some(false));
+            assert!(matches!(
+                public.restore_phase,
+                Some(ContextState::RestorePublicRefused)
+            ));
+            assert_eq!(ending.scalar_completion, None);
+            assert!(public.transfer.is_none());
+            assert!(public.signed.is_none() && public.bip340_signed.is_none());
+        } else {
+            assert_eq!(public.restore_public, Some(true));
+            assert_eq!(
+                ending.scalar_completion,
+                Some(Completion::Erased {
+                    unlock: Release::Confirmed,
+                    unmap: Release::Confirmed
+                })
+            );
+            if case.ends_with("wrong-ref") || case.ends_with("partial") {
+                assert!(matches!(
+                    public.restore_phase,
+                    Some(ContextState::RestoreFillRefused)
+                ));
+                assert!(public.signed.is_none() && public.bip340_signed.is_none());
+                if case.ends_with("partial") {
+                    assert_eq!(public.transfer.unwrap().accepted(), 7);
+                } else {
+                    assert!(public.transfer.is_none());
+                }
+            } else {
+                assert_eq!(public.transfer.unwrap().accepted(), 32);
+                if case.ends_with("zero") {
+                    assert_eq!(public.validity, Some(false));
+                    assert!(matches!(
+                        public.restore_phase,
+                        Some(ContextState::ScalarChecked)
+                    ));
+                    assert!(public.signed.is_none() && public.bip340_signed.is_none());
+                } else if case.ends_with("mismatch") {
+                    assert_eq!(public.validity, Some(true));
+                    assert_eq!(public.correspondence, Some(false));
+                    assert!(matches!(
+                        public.restore_phase,
+                        Some(ContextState::RestoreCorrespondenceRefused)
+                    ));
+                    assert!(public.signed.is_none() && public.bip340_signed.is_none());
+                } else {
+                    assert_eq!(public.validity, Some(true));
+                    assert_eq!(public.correspondence, Some(true));
+                    let actual = if case.starts_with('E') {
+                        assert_eq!(public.signed, Some(true));
+                        assert!(matches!(
+                            public.restore_phase,
+                            Some(ContextState::EcdsaSerialized)
+                        ));
+                        public.compact.unwrap()
+                    } else {
+                        assert_eq!(public.bip340_signed, Some(true));
+                        assert!(matches!(
+                            public.restore_phase,
+                            Some(ContextState::Bip340Signed)
+                        ));
+                        public.bip340_signature.unwrap()
+                    };
+                    assert!(actual == expected);
+                    let mut changed = expected;
+                    changed[0] ^= 1;
+                    assert!(actual != changed);
+                }
+            }
+        }
+        println!("custody known answer case completed: {case}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn known_answer_cases(cases: &[&str], test: &str) {
+        if let Ok(case) = std::env::var("CUSTODY_KNOWN_ANSWER_CASE") {
+            let budget: usize = std::env::var("CUSTODY_KNOWN_ANSWER_BUDGET")
+                .unwrap()
+                .parse()
+                .unwrap();
+            OperationsProtection::for_credential().unwrap();
+            std::thread::spawn(move || run_known_answer_case(&case, budget))
+                .join()
+                .unwrap();
+            return;
+        }
+        for case in cases {
+            let output = labelled_child(
+                &format!("execution::tests::{test}"),
+                "CUSTODY_KNOWN_ANSWER_CASE",
+                case,
+                "CUSTODY_KNOWN_ANSWER_BUDGET",
+                two_page_budget(),
+            );
+            assert!(output.status.success(), "{case}: {output:?}");
+            assert!(has_marker(
+                &output,
+                &format!("custody known answer case completed: {case}")
+            ));
+        }
+    }
+
+    /// Full received owners sign only after exact public correspondence and both completions.
+    /// (´verif:wdguide:custody-native-known-answers´)
+    /// ´test:unit:custody-native-ecdsa-known-answers´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_ecdsa_known_answers() {
+        known_answer_cases(
+            &[
+                "E0",
+                "E1",
+                "E0-invalid-public",
+                "E0-partial",
+                "E0-wrong-ref",
+                "E0-zero",
+                "E0-mismatch",
+            ],
+            "custody_native_ecdsa_known_answers",
+        );
+    }
+
+    /// X-only received owners sign only after exact public correspondence and both completions.
+    /// (´verif:wdguide:custody-native-known-answers´)
+    /// ´test:unit:custody-native-bip340-known-answers´
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn custody_native_bip340_known_answers() {
+        known_answer_cases(
+            &[
+                "X0",
+                "X1",
+                "X2",
+                "X3",
+                "X0-invalid-public",
+                "X0-partial",
+                "X0-wrong-ref",
+                "X0-zero",
+                "X0-mismatch",
+            ],
+            "custody_native_bip340_known_answers",
+        );
     }
 }
