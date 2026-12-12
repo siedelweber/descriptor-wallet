@@ -211,6 +211,66 @@
 //! use wallet_secret_memory::wallet_key::{TransferOutcome, TransferReport};
 //! fn forge() -> TransferReport { TransferReport { accepted: 0, outcome: TransferOutcome::Complete } }
 //! ```
+//!
+//! The supplied conformance role stays distinct from a fresh signing role.
+//! (´verif:wdguide:memory-key-conformance´)
+//! ```compile_fail,E0451
+//! use wallet_secret_memory::wallet_key::SuppliedSigningAuxIn;
+//! fn forge<'a>() -> SuppliedSigningAuxIn<'a> { SuppliedSigningAuxIn { pointer: todo!(), marker: todo!() } }
+//! ```
+//! ```compile_fail,E0382
+//! use wallet_secret_memory::wallet_key::SuppliedSigningAuxIn;
+//! fn copy(value: SuppliedSigningAuxIn<'_>) { let first = value; let second = value; drop((first, second)); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::SuppliedSigningAuxIn;
+//! fn clone(value: &SuppliedSigningAuxIn<'_>) { let _ = <SuppliedSigningAuxIn<'_> as Clone>::clone(value); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::SuppliedSigningAuxIn;
+//! fn require_send<T: Send>() {}
+//! fn reject() { require_send::<SuppliedSigningAuxIn<'static>>(); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::SuppliedSigningAuxIn;
+//! fn require_sync<T: Sync>() {}
+//! fn reject() { require_sync::<SuppliedSigningAuxIn<'static>>(); }
+//! ```
+//! ```compile_fail,E0308
+//! use wallet_secret_memory::wallet_key::{SigningAuxIn, SuppliedSigningAuxIn};
+//! fn reject<'a>(value: SuppliedSigningAuxIn<'a>) -> SigningAuxIn<'a> { value }
+//! ```
+//! ```compile_fail,E0308
+//! use wallet_secret_memory::wallet_key::{SigningAuxIn, SuppliedSigningAuxIn};
+//! fn fresh(_: SigningAuxIn<'_>) {}
+//! fn reject(value: SuppliedSigningAuxIn<'_>) { fresh(value); }
+//! ```
+//! ```compile_fail,E0308
+//! use wallet_secret_memory::wallet_key::{SigningAuxIn, SuppliedSigningAuxIn};
+//! fn fresh(_: SigningAuxIn<'_>) {}
+//! fn reject(value: SuppliedSigningAuxIn<'_>) { let call: fn(SigningAuxIn<'_>) = fresh; call(value); }
+//! ```
+//! ```compile_fail,E0277
+//! use wallet_secret_memory::wallet_key::{SigningAuxIn, SuppliedSigningAuxIn};
+//! fn wrapper<T: Into<SigningAuxIn<'static>>>(value: T) { let _ = value.into(); }
+//! fn reject(value: SuppliedSigningAuxIn<'static>) { wrapper(value); }
+//! ```
+//! ```compile_fail,E0382
+//! use wallet_secret_memory::wallet_key::SuppliedSigningAuxIn;
+//! fn reject(value: SuppliedSigningAuxIn<'_>) { let _ = value.into_ecdsa(); let _ = value.into_bip340(); }
+//! ```
+//! ```compile_fail,E0382
+//! use wallet_secret_memory::wallet_key::SuppliedSigningAuxIn;
+//! fn reject(value: SuppliedSigningAuxIn<'_>) { let _ = value.into_bip340(); let _ = value.into_ecdsa(); }
+//! ```
+//! ```compile_fail,E0499
+//! use wallet_secret_memory::wallet_key::WalletWorkspace;
+//! fn reject(workspace: &mut WalletWorkspace) { let parts = workspace.prepare_with_supplied_auxiliary(&[0; 32]).unwrap(); let _ = workspace.prepare(); drop(parts); }
+//! ```
+//! ```compile_fail,E0505
+//! use wallet_secret_memory::wallet_key::WalletWorkspace;
+//! fn reject(mut workspace: WalletWorkspace) { let parts = workspace.prepare_with_supplied_auxiliary(&[0; 32]).unwrap(); let _ = workspace.complete(); drop(parts); }
+//! ```
 
 use crate::Error;
 use crate::home::{Home, Protection, WalletFailure, WalletRole};
@@ -501,6 +561,55 @@ impl WalletWorkspace {
         )
     }
 
+    /// Prepare a fresh context seed with a public conformance auxiliary value.
+    /// # Errors
+    /// Refuses ownership, geometry or entropy failure without lending parts.
+    pub fn prepare_with_supplied_auxiliary<'a>(
+        &'a mut self,
+        input: &[u8; 32],
+    ) -> Result<
+        (
+            ContextAllocation<'a>,
+            ContextSeedIn<'a>,
+            SuppliedSigningAuxIn<'a>,
+            KeypairSlot<'a>,
+        ),
+        Error,
+    > {
+        self.prepare_with_supplied_auxiliary_from(input, |bytes| {
+            getrandom::fill(bytes).map_err(|_| Error::Entropy)
+        })
+    }
+
+    fn prepare_with_supplied_auxiliary_from<'a>(
+        &'a mut self,
+        input: &[u8; 32],
+        seed_fill: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<
+        (
+            ContextAllocation<'a>,
+            ContextSeedIn<'a>,
+            SuppliedSigningAuxIn<'a>,
+            KeypairSlot<'a>,
+        ),
+        Error,
+    > {
+        let prepared = self.prepare_with(seed_fill, |bytes| {
+            bytes.copy_from_slice(input);
+            Ok(())
+        })?;
+        let (context, seed, auxiliary, keypair) = prepared.into_parts();
+        Ok((
+            context,
+            seed,
+            SuppliedSigningAuxIn {
+                pointer: auxiliary.pointer,
+                marker: PhantomData,
+            },
+            keypair,
+        ))
+    }
+
     fn prepare_with(
         &mut self,
         seed_fill: impl FnOnce(&mut [u8]) -> Result<(), Error>,
@@ -616,6 +725,29 @@ pub struct SigningAuxIn<'a> {
 }
 
 impl<'a> SigningAuxIn<'a> {
+    pub fn into_ecdsa(self) -> EcdsaAdditionalIn<'a> {
+        EcdsaAdditionalIn {
+            pointer: self.pointer.cast(),
+            marker: PhantomData,
+        }
+    }
+
+    pub fn into_bip340(self) -> Bip340AuxIn<'a> {
+        Bip340AuxIn {
+            pointer: self.pointer,
+            marker: PhantomData,
+        }
+    }
+}
+
+/// A public conformance input held in the existing protected auxiliary region.
+/// (´sig:wdguide:memory-key-conformance´)
+pub struct SuppliedSigningAuxIn<'a> {
+    pointer: *const c_uchar,
+    marker: PhantomData<(&'a NativeSigningAux, Rc<()>)>,
+}
+
+impl<'a> SuppliedSigningAuxIn<'a> {
     pub fn into_ecdsa(self) -> EcdsaAdditionalIn<'a> {
         EcdsaAdditionalIn {
             pointer: self.pointer.cast(),
@@ -1695,6 +1827,26 @@ mod tests {
         }
     }
 
+    /// Supplied input uses the same protected layout and retained completion owner.
+    /// (´verif:wdguide:memory-key-conformance´)
+    /// ´test:unit:memory-key-conformance-preparation´
+    #[test]
+    fn memory_key_conformance_preparation() {
+        for case in ["supplied", "supplied-partial-seed"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "wallet_key::tests::wallet_workspace_cases",
+                    "--nocapture",
+                ])
+                .env("WALLET_WORKSPACE_CASE", case)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{case}: {result:?}");
+            assert_child_finished(&result, "workspace", case);
+        }
+    }
+
     fn run_workspace_case(case: &str) {
         let protection = protection();
         let layout = NativeLayout::from_preallocated_size(216).unwrap();
@@ -1761,6 +1913,67 @@ mod tests {
             .unwrap_or_else(|failure| panic!("workspace acquisition: {:?}", failure.cause()));
         assert_eq!(wallet_reserved_test(), before + charge);
         match case {
+            "supplied" => {
+                let expected = [0x5a; 32];
+                workspace.home.workspace_mut().unwrap()[..layout.accounting.total].fill(0xa5);
+                let (context, seed, auxiliary, keypair) = workspace
+                    .prepare_with_supplied_auxiliary(&expected)
+                    .unwrap();
+                let base = context.pointer.as_ptr() as usize;
+                assert_eq!(seed.pointer as usize - base, layout.accounting.seed_offset);
+                assert_eq!(
+                    auxiliary.pointer as usize - base,
+                    layout.accounting.auxiliary_offset
+                );
+                assert_eq!(
+                    keypair.pointer.as_ptr() as usize - base,
+                    layout.accounting.keypair_offset
+                );
+                let _ = auxiliary.into_ecdsa();
+                let bytes = workspace.home.workspace_mut().unwrap();
+                assert!(
+                    bytes[..layout.accounting.context_extent]
+                        .iter()
+                        .all(|byte| *byte == 0)
+                );
+                assert!(
+                    bytes[layout.accounting.keypair_offset..layout.accounting.seed_offset]
+                        .iter()
+                        .all(|byte| *byte == 0)
+                );
+                assert!(
+                    bytes[layout.accounting.seed_offset..layout.accounting.auxiliary_offset]
+                        .iter()
+                        .any(|byte| *byte != 0)
+                );
+                assert!(
+                    bytes[layout.accounting.auxiliary_offset
+                        ..layout.accounting.auxiliary_offset + expected.len()]
+                        == expected
+                );
+                let (_, _, auxiliary, _) = workspace
+                    .prepare_with_supplied_auxiliary(&expected)
+                    .unwrap();
+                let _ = auxiliary.into_bip340();
+            }
+            "supplied-partial-seed" => {
+                let expected = [0x5a; 32];
+                assert!(matches!(
+                    workspace.prepare_with_supplied_auxiliary_from(&expected, |bytes| {
+                        bytes[..7].fill(0x5a);
+                        Err(Error::Entropy)
+                    }),
+                    Err(Error::Entropy)
+                ));
+                let bytes = workspace.home.workspace_mut().unwrap();
+                assert!(
+                    bytes[layout.accounting.auxiliary_offset
+                        ..layout.accounting.auxiliary_offset + expected.len()]
+                        .iter()
+                        .all(|byte| *byte == 0)
+                );
+                assert!(workspace.prepare().is_ok());
+            }
             "normal" => {
                 workspace.home.workspace_mut().unwrap()[..layout.accounting.total].fill(0xa5);
                 {

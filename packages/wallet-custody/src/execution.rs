@@ -11,7 +11,8 @@ use wallet_secret_memory::{
         AcquisitionFailure, Bip340AuxIn, Completion, ContextAllocation, ContextIn, ContextInOut,
         ContextSeedIn, EcdsaAdditionalIn, FullScalar, KeyProtection, KeypairIn, KeypairOut,
         KeypairSlot, NativeContext, NativeLayout, Release, ScalarIn, ScalarInbound, ScalarOutbound,
-        TransferOutcome, TransferReport, WalletWorkspace, XOnlyScalar,
+        SigningAuxIn, SuppliedSigningAuxIn, TransferOutcome, TransferReport, WalletWorkspace,
+        XOnlyScalar,
     },
 };
 
@@ -149,6 +150,9 @@ enum ContextState {
     RestorePublicValidated,
     RestoreFillRefused,
     RestoreFilled,
+    RestoreFullMatched,
+    RestoreXOnlyMatched,
+    RestoreCorrespondenceRefused,
     ScalarChecking,
     ScalarChecked,
     PublicCreating,
@@ -193,6 +197,9 @@ fn context_state_can_destroy(state: ContextState) -> bool {
             | ContextState::RestorePublicValidated
             | ContextState::RestoreFillRefused
             | ContextState::RestoreFilled
+            | ContextState::RestoreFullMatched
+            | ContextState::RestoreXOnlyMatched
+            | ContextState::RestoreCorrespondenceRefused
             | ContextState::ScalarChecked
             | ContextState::PublicRefused
             | ContextState::PublicSerialized
@@ -227,6 +234,17 @@ fn restoration_fill(state: ContextState, complete: bool) -> Option<ContextState>
     match (state, complete) {
         (ContextState::RestorePublicValidated, true) => Some(ContextState::RestoreFilled),
         (ContextState::RestorePublicValidated, false) => Some(ContextState::RestoreFillRefused),
+        _ => None,
+    }
+}
+
+fn restoration_correspondence(state: ContextState, matches: bool) -> Option<ContextState> {
+    match (state, matches) {
+        (ContextState::PublicSerialized, true) => Some(ContextState::RestoreFullMatched),
+        (ContextState::XOnlySerialized, true) => Some(ContextState::RestoreXOnlyMatched),
+        (ContextState::PublicSerialized | ContextState::XOnlySerialized, false) => {
+            Some(ContextState::RestoreCorrespondenceRefused)
+        }
         _ => None,
     }
 }
@@ -288,6 +306,66 @@ enum ConstructionScalarRef<'a> {
     XOnly(&'a XOnlyScalar),
 }
 
+enum ConstructionSigningAux<'a> {
+    Fresh(SigningAuxIn<'a>),
+    Supplied(SuppliedSigningAuxIn<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum ConstructionAuxKind {
+    Fresh,
+    Supplied,
+}
+
+impl ConstructionSigningAux<'_> {
+    fn kind(&self) -> ConstructionAuxKind {
+        match self {
+            Self::Fresh(_) => ConstructionAuxKind::Fresh,
+            Self::Supplied(_) => ConstructionAuxKind::Supplied,
+        }
+    }
+}
+
+fn ecdsa_aux_entry(state: ContextState, kind: ConstructionAuxKind) -> bool {
+    matches!(
+        (state, kind),
+        (ContextState::PublicSerialized, ConstructionAuxKind::Fresh)
+            | (
+                ContextState::RestoreFullMatched,
+                ConstructionAuxKind::Supplied
+            )
+    )
+}
+
+fn bip340_aux_entry(state: ContextState, kind: ConstructionAuxKind) -> bool {
+    matches!(
+        (state, kind),
+        (ContextState::XOnlySerialized, ConstructionAuxKind::Fresh)
+            | (
+                ContextState::RestoreXOnlyMatched,
+                ConstructionAuxKind::Supplied
+            )
+    )
+}
+
+struct KnownAnswerInput<'a> {
+    message: &'a [u8; 32],
+    auxiliary: &'a [u8; 32],
+}
+
+struct RestorationInput<'a> {
+    descriptor: Descriptor,
+    known_answer: Option<KnownAnswerInput<'a>>,
+}
+
+impl<'a> KnownAnswerInput<'a> {
+    // No caller until the executing test extension (´verif:wdguide:custody-native-known-answer-evidence´).
+    #[expect(dead_code, reason = "joined before its executing test extension")]
+    fn new(message: &'a [u8; 32], auxiliary: &'a [u8; 32]) -> Self {
+        Self { message, auxiliary }
+    }
+}
+
 fn classify_public_create(result: c_int) -> Option<bool> {
     match result {
         0 => Some(false),
@@ -317,7 +395,10 @@ fn fixed_nonce_present(nonce: NonceFn) -> bool {
 }
 
 fn ecdsa_sign_entry(state: ContextState) -> bool {
-    state == ContextState::PublicSerialized
+    matches!(
+        state,
+        ContextState::PublicSerialized | ContextState::RestoreFullMatched
+    )
 }
 
 fn ecdsa_serialize_entry(state: ContextState) -> bool {
@@ -325,7 +406,10 @@ fn ecdsa_serialize_entry(state: ContextState) -> bool {
 }
 
 fn bip340_sign_entry(state: ContextState) -> bool {
-    state == ContextState::XOnlySerialized
+    matches!(
+        state,
+        ContextState::XOnlySerialized | ContextState::RestoreXOnlyMatched
+    )
 }
 
 fn classify_bip340_sign(result: c_int) -> Option<bool> {
@@ -396,6 +480,11 @@ impl<'a> ContextSession<'a> {
             std::process::abort();
         };
         self.state.state = next;
+    }
+
+    fn record_correspondence(&mut self, matches: bool) {
+        self.state.state = restoration_correspondence(self.state.state, matches)
+            .unwrap_or_else(|| std::process::abort());
     }
 
     fn new(state: &'a mut ContextStateGuard) -> Self {
@@ -579,9 +668,9 @@ impl<'a> ContextSession<'a> {
         &mut self,
         initialized: InitializedKeypair<'_, '_>,
         message: &[u8; 32],
-        auxiliary: Bip340AuxIn<'_>,
+        auxiliary: ConstructionSigningAux<'_>,
     ) -> Option<[u8; 64]> {
-        if !bip340_sign_entry(self.state.state) || self.context.is_none() {
+        if !bip340_aux_entry(self.state.state, auxiliary.kind()) || self.context.is_none() {
             std::process::abort();
         }
         let Some(handle) = self.context.as_mut() else {
@@ -593,7 +682,11 @@ impl<'a> ContextSession<'a> {
         let mut signature = [0xffu8; 64];
         let output = signature.as_mut_ptr();
         self.state.state = ContextState::Bip340Signing;
-        // SAFETY: The sole construction caller ReservationBatch::exercise_contexts supplies InitializedKeypair only after result 1 of this XOnly path's protected keypair creation, retains its unchanged slot through successful public extraction and serialization, and retains this session's successfully created and randomized proper context in the current process with unchanged callbacks. context is borrowed through NativeContext::input; keypair is the non-null aligned KeypairIn from that exact initialized readable protected slot, with no intervening mutation. auxiliary is the fresh non-null readable 32-byte protected Bip340AuxIn consumed from this workspace's SigningAuxIn::into_bip340. message is the complete initialized public 32-byte array; output is a distinct non-null writable initialized 64-byte array. All regions remain backed and disjoint, with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is Bip340Signing; C retains no pointer and the protected owners remain retained until actual ending and context destruction. Only result 1 permits returning the public output and records Bip340Signed; result 0 discards output unread and records destroy-only Bip340Refused without retry. Any other result aborts. All loans, including the initialization proof and keypair slot, end before context destruction, and workspace completion remains the keypair's erasure owner. Declaration and selected archive agreement, the without-VERIFY build, fixed context-aware nonce policy, all-return residue account and independently examined non-returning default callbacks precede execution. No production signature permission follows.
+        let auxiliary = match auxiliary {
+            ConstructionSigningAux::Fresh(value) => value.into_bip340(),
+            ConstructionSigningAux::Supplied(value) => value.into_bip340(),
+        };
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplies InitializedKeypair only after result 1 of this XOnly path's protected keypair creation, retains its unchanged slot through successful public extraction and serialization, and retains this session's successfully created and randomized proper context in the current process with unchanged callbacks. context is borrowed through NativeContext::input; keypair is the non-null aligned KeypairIn from that exact initialized readable protected slot, with no intervening mutation. On exercise_contexts the auxiliary role is freshly acquired SigningAuxIn; on exercise_restoration it is SuppliedSigningAuxIn containing the recorded public conformance input, and this received XOnly owner has matched its independently selected descriptor before signing. The method checks the role variant against the corresponding entry state before conversion. auxiliary is the non-null readable 32-byte protected Bip340AuxIn consumed from that role by its into_bip340 conversion immediately before this call. message is the complete initialized public 32-byte array; output is a distinct non-null writable initialized 64-byte array. All regions remain backed and disjoint, with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is Bip340Signing; C retains no pointer and the protected owners remain retained until actual ending and context destruction. Only result 1 permits returning the public output and records Bip340Signed; result 0 discards output unread and records destroy-only Bip340Refused without retry. Any other result aborts. All loans, including the initialization proof and keypair slot, end before context destruction, and workspace completion remains the keypair's erasure owner. Declaration and selected archive agreement, the without-VERIFY build, fixed context-aware nonce policy, all-return residue account and independently examined non-returning default callbacks precede execution. No production signature permission follows.
         // (´cav:wdguide:custody-native-bip340-sign´)
         let result = unsafe { schnorrsig_sign32(context, output, message, keypair, auxiliary) };
         match classify_bip340_sign(result) {
@@ -680,9 +773,9 @@ impl<'a> ContextSession<'a> {
         &mut self,
         owner: &FullScalar,
         message: &[u8; 32],
-        additional: EcdsaAdditionalIn<'_>,
+        auxiliary: ConstructionSigningAux<'_>,
     ) -> Result<Option<SignedEcdsa>, Error> {
-        if !ecdsa_sign_entry(self.state.state) || self.context.is_none() {
+        if !ecdsa_aux_entry(self.state.state, auxiliary.kind()) || self.context.is_none() {
             std::process::abort();
         }
         let scalar = owner.scalar_in()?;
@@ -695,7 +788,11 @@ impl<'a> ContextSession<'a> {
         let message = message.as_ptr();
         let context = handle.input();
         self.state.state = ContextState::EcdsaSigning;
-        // SAFETY: The sole construction caller ReservationBatch::exercise_contexts retains the same complete FullScalar that validated and produced the full public key and this session's successfully created and randomized proper context in the current process with unchanged callbacks. context is borrowed through NativeContext::input; scalar is FullScalar::scalar_in for its initialized readable 32-byte field. additional is the fresh non-null readable 32-byte protected EcdsaAdditionalIn consumed from this workspace's SigningAuxIn::into_ecdsa. message is the complete initialized public 32-byte array. nonce is the non-null NonceFn from this module's fixed RFC6979 read. output is a distinct non-null aligned writable MaybeUninit<Signature> slot of the binding's full extent. All regions remain backed and disjoint, with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is EcdsaSigning; C retains no pointer and the context remains owned until destruction returns. Only result 1 constructs SignedEcdsa; result 0 discards output unread and records destroy-only EcdsaRefused without retry. Any other result aborts. Declaration and selected archive agreement, the without-VERIFY build, nonce policy, all-return residue account and independently examined non-returning default callbacks precede execution. No production signature permission follows.
+        let additional = match auxiliary {
+            ConstructionSigningAux::Fresh(value) => value.into_ecdsa(),
+            ConstructionSigningAux::Supplied(value) => value.into_ecdsa(),
+        };
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, retains the same complete FullScalar that validated and produced the full public key and this session's successfully created and randomized proper context in the current process with unchanged callbacks. context is borrowed through NativeContext::input; scalar is FullScalar::scalar_in for its initialized readable 32-byte field. On exercise_contexts the auxiliary role is freshly acquired SigningAuxIn; on exercise_restoration it is SuppliedSigningAuxIn containing the recorded public conformance input, and this received FullScalar has matched its independently selected descriptor before signing. The method checks the role variant against the corresponding entry state before conversion. additional is the non-null readable 32-byte protected EcdsaAdditionalIn consumed from that role by its into_ecdsa conversion immediately before this call. message is the complete initialized public 32-byte array. nonce is the non-null NonceFn from this module's fixed RFC6979 read. output is a distinct non-null aligned writable MaybeUninit<Signature> slot of the binding's full extent. All regions remain backed and disjoint, with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is EcdsaSigning; C retains no pointer and the context remains owned until destruction returns. Only result 1 constructs SignedEcdsa; result 0 discards output unread and records destroy-only EcdsaRefused without retry. Any other result aborts. Declaration and selected archive agreement, the without-VERIFY build, nonce policy, all-return residue account and independently examined non-returning default callbacks precede execution. No production signature permission follows.
         // (´cav:wdguide:custody-native-ecdsa-sign´)
         let result = unsafe { ecdsa_sign(context, output, message, scalar, nonce, additional) };
         match classify_ecdsa_sign(result) {
@@ -724,7 +821,7 @@ impl<'a> ContextSession<'a> {
         let output = compact.as_mut_ptr();
         let context = handle.input();
         self.state.state = ContextState::EcdsaSerializing;
-        // SAFETY: The sole construction caller ReservationBatch::exercise_contexts supplies SignedEcdsa only after result 1 of this path's ECDSA signing and retains this session's proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input is the non-null aligned pointer to the initialized unmodified Signature in that consumed private wrapper's slot. output is a distinct non-null writable full 64-byte public array. All extents remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is EcdsaSerializing; C retains no pointer and the context remains owned until destruction returns. Only result 1 permits observing the compact bytes; any other result aborts without partial output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, all-return account and independently examined non-returning default callbacks precede execution. No verified-signature or production permission follows.
+        // SAFETY: The admitted construction caller, ReservationBatch::exercise_contexts or ReservationBatch::exercise_restoration, supplies SignedEcdsa only after result 1 of this path's ECDSA signing and retains this session's proper live context in the current process with unchanged callbacks. context is borrowed through NativeContext::input. input is the non-null aligned pointer to the initialized unmodified Signature in that consumed private wrapper's slot. output is a distinct non-null writable full 64-byte public array. All extents remain backed and disjoint with no conflicting access, input mutation, fork, invalidation, completion or other native work throughout the call. The account is EcdsaSerializing; C retains no pointer and the context remains owned until destruction returns. Only result 1 permits observing the compact bytes; any other result aborts without partial output or completion claims. Declaration and selected archive agreement, the without-VERIFY build, all-return account and independently examined non-returning default callbacks precede execution. No verified-signature or production permission follows.
         // (´cav:wdguide:custody-native-ecdsa-serialize´)
         let result = unsafe { ecdsa_signature_serialize_compact(context, output, input) };
         if !serialized_ecdsa_complete(result) {
@@ -914,6 +1011,7 @@ impl ScalarConstruction {
         reference: RestRef,
         half: &mut StdUnixReadHalf<'_>,
         budget: usize,
+        known_answer: Option<KnownAnswerInput<'_>>,
     ) -> ScalarConstructionEnding {
         let mut construction = Self {
             batch: ReservationBatch::acquire(0, 1, budget),
@@ -936,7 +1034,10 @@ impl ScalarConstruction {
                 .exercise_restoration(
                     &mut construction.scalar,
                     protection,
-                    descriptor,
+                    RestorationInput {
+                        descriptor,
+                        known_answer,
+                    },
                     transition,
                     reference,
                     half,
@@ -1115,8 +1216,11 @@ impl ReservationBatch {
                                         let compressed = session.serialize_public(created);
                                         report.compressed = Some(compressed);
                                         let message = [0x42; 32];
-                                        let additional = auxiliary.into_ecdsa();
-                                        match session.sign_ecdsa(owner, &message, additional) {
+                                        match session.sign_ecdsa(
+                                            owner,
+                                            &message,
+                                            ConstructionSigningAux::Fresh(auxiliary),
+                                        ) {
                                             Ok(Some(signed)) => {
                                                 report.signed = Some(true);
                                                 report.compact =
@@ -1146,9 +1250,11 @@ impl ReservationBatch {
                                         report.xonly = Some(public);
                                         report.parity = Some(parity);
                                         let message = [0x42; 32];
-                                        let additional = auxiliary.into_bip340();
-                                        match session.sign_bip340(initialized, &message, additional)
-                                        {
+                                        match session.sign_bip340(
+                                            initialized,
+                                            &message,
+                                            ConstructionSigningAux::Fresh(auxiliary),
+                                        ) {
                                             Some(signature) => {
                                                 report.bip340_signed = Some(true);
                                                 report.bip340_signature = Some(signature);
@@ -1187,11 +1293,15 @@ impl ReservationBatch {
         &mut self,
         scalar: &mut ScalarAcquisition,
         protection: &KeyProtection,
-        descriptor: Descriptor,
+        input: RestorationInput<'_>,
         transition: &Transition,
         reference: RestRef,
         half: &mut StdUnixReadHalf<'_>,
     ) -> Result<PublicConstruction, Error> {
+        let RestorationInput {
+            descriptor,
+            known_answer,
+        } = input;
         let mut report = PublicConstruction::default();
         if self.cause.is_some() {
             return Ok(report);
@@ -1201,12 +1311,33 @@ impl ReservationBatch {
         }
         let entry = &mut self.workspaces[0];
         entry.context.require_fresh();
-        let prepared = entry.owner.prepare()?;
-        let (allocation, seed, _, keypair) = prepared.into_parts();
+        let (allocation, seed, prepared_auxiliary, keypair) = match known_answer.as_ref() {
+            Some(input) => {
+                let (allocation, seed, auxiliary, keypair) = entry
+                    .owner
+                    .prepare_with_supplied_auxiliary(input.auxiliary)?;
+                (
+                    allocation,
+                    seed,
+                    ConstructionSigningAux::Supplied(auxiliary),
+                    keypair,
+                )
+            }
+            None => {
+                let (allocation, seed, auxiliary, keypair) = entry.owner.prepare()?.into_parts();
+                (
+                    allocation,
+                    seed,
+                    ConstructionSigningAux::Fresh(auxiliary),
+                    keypair,
+                )
+            }
+        };
         let mut session = ContextSession::new(&mut entry.context);
         session.create(allocation);
         session.randomize(seed);
         let operation: Result<(), Error> = 'operation: {
+            let auxiliary = prepared_auxiliary;
             let mut keypair = keypair;
             let selected = match (
                 descriptor.key_type(),
@@ -1320,6 +1451,20 @@ impl ReservationBatch {
                             report.correspondence =
                                 Some(encoded.as_slice() == descriptor.public_data().as_bytes());
                             report.compressed = Some(encoded);
+                            if let Some(input) = known_answer.as_ref() {
+                                let matched = report.correspondence == Some(true);
+                                session.record_correspondence(matched);
+                                if matched {
+                                    match session.sign_ecdsa(owner, input.message, auxiliary) {
+                                        Ok(Some(signed)) => {
+                                            report.signed = Some(true);
+                                            report.compact = Some(session.serialize_ecdsa(signed));
+                                        }
+                                        Ok(None) => report.signed = Some(false),
+                                        Err(error) => break 'operation Err(error),
+                                    }
+                                }
+                            }
                         }
                         Ok(None) => {
                             report.created = Some(false);
@@ -1348,6 +1493,20 @@ impl ReservationBatch {
                             report.correspondence =
                                 Some(encoded.as_slice() == descriptor.public_data().as_bytes());
                             report.xonly = Some(encoded);
+                            if let Some(input) = known_answer.as_ref() {
+                                let matched = report.correspondence == Some(true);
+                                session.record_correspondence(matched);
+                                if matched {
+                                    match session.sign_bip340(initialized, input.message, auxiliary)
+                                    {
+                                        Some(signature) => {
+                                            report.bip340_signed = Some(true);
+                                            report.bip340_signature = Some(signature);
+                                        }
+                                        None => report.bip340_signed = Some(false),
+                                    }
+                                }
+                            }
                         }
                         Ok(None) => {
                             report.created = Some(false);
@@ -2174,6 +2333,8 @@ mod tests {
         assert!(!serialized_ecdsa_complete(0));
         assert!(!serialized_ecdsa_complete(2));
         assert!(ecdsa_sign_entry(ContextState::PublicSerialized));
+        assert!(ecdsa_sign_entry(ContextState::RestoreFullMatched));
+        assert!(!ecdsa_sign_entry(ContextState::RestoreXOnlyMatched));
         assert!(!ecdsa_sign_entry(ContextState::EcdsaRefused));
         assert!(!ecdsa_sign_entry(ContextState::EcdsaSigned));
         assert!(!ecdsa_sign_entry(ContextState::EcdsaSerialized));
@@ -2181,6 +2342,8 @@ mod tests {
         assert!(!ecdsa_serialize_entry(ContextState::EcdsaRefused));
         assert!(!ecdsa_serialize_entry(ContextState::EcdsaSerialized));
         assert!(bip340_sign_entry(ContextState::XOnlySerialized));
+        assert!(bip340_sign_entry(ContextState::RestoreXOnlyMatched));
+        assert!(!bip340_sign_entry(ContextState::RestoreFullMatched));
         assert!(!bip340_sign_entry(ContextState::KeypairRefused));
         assert!(!bip340_sign_entry(ContextState::Bip340Refused));
         assert!(!bip340_sign_entry(ContextState::Bip340Signed));
@@ -2196,6 +2359,9 @@ mod tests {
             ContextState::RestorePublicValidated,
             ContextState::RestoreFillRefused,
             ContextState::RestoreFilled,
+            ContextState::RestoreFullMatched,
+            ContextState::RestoreXOnlyMatched,
+            ContextState::RestoreCorrespondenceRefused,
             ContextState::ScalarChecked,
             ContextState::PublicRefused,
             ContextState::PublicSerialized,
@@ -2263,6 +2429,22 @@ mod tests {
         ));
         assert!(restoration_fill(ContextState::Randomized, true).is_none());
         assert!(restoration_fill(ContextState::RestoreFillRefused, false).is_none());
+        assert!(matches!(
+            restoration_correspondence(ContextState::PublicSerialized, true),
+            Some(ContextState::RestoreFullMatched)
+        ));
+        assert!(matches!(
+            restoration_correspondence(ContextState::XOnlySerialized, true),
+            Some(ContextState::RestoreXOnlyMatched)
+        ));
+        assert!(matches!(
+            restoration_correspondence(ContextState::PublicSerialized, false),
+            Some(ContextState::RestoreCorrespondenceRefused)
+        ));
+        assert!(matches!(
+            restoration_correspondence(ContextState::XOnlySerialized, false),
+            Some(ContextState::RestoreCorrespondenceRefused)
+        ));
         assert!(compressed_prefix_valid(0x02));
         assert!(compressed_prefix_valid(0x03));
         assert!(!compressed_prefix_valid(0x04));
@@ -2367,6 +2549,47 @@ mod tests {
         ] {
             assert!(context_state_can_destroy(state));
             assert!(!context_state_can_complete(state));
+        }
+    }
+
+    /// State and auxiliary roles must agree before a signing conversion.
+    /// (´verif:wdguide:custody-native-known-answer-sites´)
+    /// ´test:unit:custody-native-known-answer-entry´
+    #[test]
+    fn custody_native_known_answer_entry() {
+        for (state, fresh_ecdsa, supplied_ecdsa, fresh_bip340, supplied_bip340) in [
+            (ContextState::PublicSerialized, true, false, false, false),
+            (ContextState::RestoreFullMatched, false, true, false, false),
+            (ContextState::XOnlySerialized, false, false, true, false),
+            (ContextState::RestoreXOnlyMatched, false, false, false, true),
+            (
+                ContextState::RestoreCorrespondenceRefused,
+                false,
+                false,
+                false,
+                false,
+            ),
+            (ContextState::EcdsaRefused, false, false, false, false),
+            (ContextState::Bip340Refused, false, false, false, false),
+            (ContextState::Fresh, false, false, false, false),
+            (ContextState::Ended, false, false, false, false),
+        ] {
+            assert_eq!(
+                ecdsa_aux_entry(state, ConstructionAuxKind::Fresh),
+                fresh_ecdsa
+            );
+            assert_eq!(
+                ecdsa_aux_entry(state, ConstructionAuxKind::Supplied),
+                supplied_ecdsa
+            );
+            assert_eq!(
+                bip340_aux_entry(state, ConstructionAuxKind::Fresh),
+                fresh_bip340
+            );
+            assert_eq!(
+                bip340_aux_entry(state, ConstructionAuxKind::Supplied),
+                supplied_bip340
+            );
         }
     }
 
@@ -2597,8 +2820,14 @@ mod tests {
         writer.shutdown(Shutdown::Write).unwrap();
         let ending = {
             let mut half = StdUnixReadHalf::new(&mut reader);
-            let future =
-                ScalarConstruction::restore(descriptor, &transition, reference, &mut half, budget);
+            let future = ScalarConstruction::restore(
+                descriptor,
+                &transition,
+                reference,
+                &mut half,
+                budget,
+                None,
+            );
             let mut future = std::pin::pin!(future);
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             match future.as_mut().poll(&mut context) {
