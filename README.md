@@ -1,5 +1,7 @@
 # Descriptor Wallet · `guide:wframe:overview`
 
+**Preview (The wallet's positive purpose)** · `preview:wframe:vision` [Wallet vision](docs/concepts/wallet/vision.md) argues why public descriptors, signing and continuing custody belong together, for the applications and domains that compose them (`guide:wwallet:vision`). Its readers, journey, tensions and settled choices explain the offer without serving as an implementation ledger.
+
 **Goal (Keys under descriptors)** · `goal:wframe:descriptor-custody` Descriptor Wallet is a planned set of Rust libraries for keeping keys under public descriptors, finding those descriptors by type and signing supplied data with the selected key and program. Keys whose role the consumer admits to durable custody remain available across process restarts through the consumer's storage owner (`cond:wwallet:durable-role`). The wallet knows the mathematical and mechanical expressions of its descriptors, not a chain or a domain purpose; the two questions in (`expl:wframe:two-questions`) give that boundary its shape.
 
 **Fact (Repository name and owner)** · `fact:wframe:repository-name` The name descriptor-wallet describes what this repository holds: keys kept under descriptors, generic and chain-free (`goal:wframe:descriptor-custody`). Its root owner DESCRIPTORWALLET follows that name and is distinct from the imported owner PEERNETWORK. Local label spellings are also distinct from every imported label, using the wallet subject areas of (`conv:wpractice:areas`), so an omitted owner prefix cannot silently select a local copy.
